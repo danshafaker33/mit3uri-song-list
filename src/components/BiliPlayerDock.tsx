@@ -36,6 +36,10 @@ const VOLUME_STORAGE_KEY = 'my-song-list:volume:v1';
 const QUALITY_STORAGE_KEY = 'my-song-list:qn:v1';
 
 type VideoQuality = 64 | 16; // 64 = 720P, 16 = 360P
+type ProxyStatus = 'unknown' | 'ok' | 'blocked';
+
+// Cache probe result for the current page session so switching P1-P56 never waits/spins again
+let sessionProxyStatus: ProxyStatus = 'unknown';
 
 function detectMobileDevice(): boolean {
   if (typeof window === 'undefined') return false;
@@ -179,7 +183,8 @@ export function BiliPlayerDock({
   const mediaRef = useRef<HTMLMediaElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement>(null);
   const clickTimerRef = useRef<number | null>(null);
-  const [mediaFallback, setMediaFallback] = useState(false);
+  const [proxyStatus, setProxyStatus] = useState<ProxyStatus>(() => sessionProxyStatus);
+  const [mediaFallback, setMediaFallback] = useState(() => sessionProxyStatus === 'blocked');
   const [mediaLoading, setMediaLoading] = useState(false);
   const [nativeDuration, setNativeDuration] = useState<number | null>(null);
   const [volume, setVolume] = useState<number>(getInitialVolume);
@@ -200,7 +205,8 @@ export function BiliPlayerDock({
   const isModal = view === 'modal';
   const isMini = view === 'mini';
   const isAudio = view === 'audio';
-  const useNativeMedia = !mediaFallback;
+  const useNativeMedia = proxyStatus === 'ok' && !mediaFallback;
+  const isProbingProxy = proxyStatus === 'unknown' && !mediaFallback;
   const usePureAudioElement = useNativeMedia && isMobile && isAudio;
 
   const safeCutIndex = song
@@ -269,15 +275,74 @@ export function BiliPlayerDock({
     setSeekNonce(0);
     setElapsed(0);
     setNativeDuration(null);
-    setMediaFallback(false);
-    setMediaLoading(true);
+    setMediaFallback(sessionProxyStatus === 'blocked');
+    setMediaLoading(sessionProxyStatus !== 'blocked');
     onPausedChange(false);
     setDraggingSec(null);
     draggingSecRef.current = null;
     pendingResumeSecRef.current = 0;
     latestTimeRef.current = 0;
+    if (sessionProxyStatus === 'blocked' && isMobile && isAudio) {
+      onChangeView('modal');
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [song?.id, currentCut?.bvid, currentCut?.page]);
+
+  // One-time fast proxy probe: if the edge node is blocked by Bilibili (e.g. HTTP 412),
+  // switch immediately to Bilibili iframe for the whole session without stalling on every cut.
+  useEffect(() => {
+    if (!song || !currentCut || proxyStatus !== 'unknown') return;
+    let cancelled = false;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 4500);
+    const probeUrl =
+      isMobile && isAudio
+        ? getBiliAudioProxyUrl(currentCut)
+        : getBiliVideoProxyUrl(currentCut, quality);
+
+    (async () => {
+      try {
+        const resp = await fetch(probeUrl, {
+          headers: { Range: 'bytes=0-1' },
+          signal: controller.signal,
+        });
+        const ct = resp.headers.get('content-type') || '';
+        const ok = (resp.ok || resp.status === 206) && /^(audio|video)\//i.test(ct);
+        resp.body?.cancel().catch(() => {});
+        if (cancelled) return;
+        if (ok) {
+          sessionProxyStatus = 'ok';
+          setProxyStatus('ok');
+        } else {
+          sessionProxyStatus = 'blocked';
+          setProxyStatus('blocked');
+          setMediaFallback(true);
+          setMediaLoading(false);
+          if (isMobile && isAudio) {
+            onChangeView('modal');
+          }
+        }
+      } catch {
+        if (cancelled) return;
+        sessionProxyStatus = 'blocked';
+        setProxyStatus('blocked');
+        setMediaFallback(true);
+        setMediaLoading(false);
+        if (isMobile && isAudio) {
+          onChangeView('modal');
+        }
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeoutId);
+      controller.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [song?.id, currentCut?.bvid, currentCut?.page, proxyStatus, isMobile, isAudio]);
 
   // Clear pending resume anchor when player closes
   useEffect(() => {
@@ -291,7 +356,7 @@ export function BiliPlayerDock({
     }
   }, [song, onPausedChange]);
 
-  // Sync external pause/resume changes (e.g. clicking song card cover) with active media element / iframe
+  // Sync external pause/resume changes (e.g. clicking song card cover) with active native media element
   useEffect(() => {
     const prevPaused = prevPausedRef.current;
     prevPausedRef.current = isPaused;
@@ -304,9 +369,6 @@ export function BiliPlayerDock({
       } else if (el.paused && el.readyState >= 1) {
         el.play().catch(() => {});
       }
-    } else if (!isPaused) {
-      setSeekStart(Math.floor(elapsed));
-      setSeekNonce((n) => n + 1);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPaused, useNativeMedia]);
@@ -361,18 +423,11 @@ export function BiliPlayerDock({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [trackKey, useNativeMedia, usePureAudioElement, quality, mediaLoading, isPaused, isMobile, isAudio]);
 
-  // Fallback estimated timer for iframe mode only
+  // Disable fake timer in iframe mode: Bilibili's cross-origin iframe cannot report real playback progress
   useEffect(() => {
-    if (!song || !currentCut || isPaused || useNativeMedia) return;
-    const timer = window.setInterval(() => {
-      if (draggingSecRef.current !== null) return;
-      setElapsed((prev) => {
-        if (cutDuration && prev >= cutDuration) return cutDuration;
-        return prev + 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [song?.id, currentCut?.bvid, currentCut?.page, seekNonce, cutDuration, isPaused, useNativeMedia]);
+    if (!song || !currentCut || !useNativeMedia) return;
+    return undefined;
+  }, [song?.id, currentCut?.bvid, currentCut?.page, useNativeMedia]);
 
   // Click-outside or Esc to dismiss upward 分P / queue popover
   useEffect(() => {
@@ -743,17 +798,19 @@ export function BiliPlayerDock({
   const watchUrl = getBiliWatchUrl(currentCut);
   const currentCutLabel = currentCut.label || `版本 ${safeCutIndex + 1}`;
 
-  const statusBadgeText = isPaused
-    ? '已暂停'
-    : useNativeMedia
-      ? mediaLoading
-        ? '缓冲中...'
-        : usePureAudioElement
-          ? '纯音频'
-          : quality === 64
-            ? '原生 720P'
-            : '原生 360P'
-      : '外链兼容';
+  const statusBadgeText = isProbingProxy
+    ? '检测线路...'
+    : isPaused && useNativeMedia
+      ? '已暂停'
+      : useNativeMedia
+        ? mediaLoading
+          ? '缓冲中...'
+          : usePureAudioElement
+            ? '纯音频'
+            : quality === 64
+              ? '原生 720P'
+              : '原生 360P'
+        : '外链兼容';
 
   const renderQueueItems = (onPicked?: () => void) =>
     isMultiPartSolo
@@ -851,106 +908,125 @@ export function BiliPlayerDock({
         });
 
   // Shared timeline & volume bar component reused in audio, mini, and modal views
-  const renderTimelineAndVolume = (compact?: boolean) => (
-    <div
-      className={`flex ${
-        compact ? 'flex-col gap-1.5' : 'flex-col sm:flex-row sm:items-center gap-2 sm:gap-3'
-      } pt-1.5 border-t border-line/50`}
-    >
-      <div className="flex items-center gap-2 flex-1 min-w-0">
-        {cutDuration ? (
-          <>
-            <span className="text-[11px] font-mono text-muted w-10 text-right shrink-0">
-              {formatDuration(displayTime)}
+  const renderTimelineAndVolume = (compact?: boolean) => {
+    if (!useNativeMedia) {
+      return (
+        <div className="pt-1.5 border-t border-line/50 text-[11px] text-muted flex items-center gap-1.5">
+          {isProbingProxy ? (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin text-accent shrink-0" />
+              <span>正在检测播放线路...</span>
+            </>
+          ) : (
+            <span>
+              {isAudio
+                ? '当前为 B站外链兼容播放，点击「显示画面」可拖动进度与调节音量'
+                : '当前为 B站官方播放器，请在上方画面内点击播放、拖动进度与调节音量'}
             </span>
+          )}
+        </div>
+      );
+    }
 
-            <div className="relative flex-1 flex items-center">
-              <input
-                type="range"
-                min={0}
-                max={cutDuration}
-                step={1}
-                value={Math.min(displayTime, cutDuration)}
-                aria-label="播放进度跳转"
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  draggingSecRef.current = val;
-                  setDraggingSec(val);
-                }}
-                onPointerUp={(e) => {
-                  commitSeek(Number((e.target as HTMLInputElement).value));
-                }}
-                onMouseUp={(e) => {
-                  if (draggingSecRef.current !== null) {
-                    commitSeek(Number((e.target as HTMLInputElement).value));
-                  }
-                }}
-                onTouchEnd={() => {
-                  if (draggingSecRef.current !== null) {
-                    commitSeek(draggingSecRef.current);
-                  }
-                }}
-                onKeyUp={(e) => {
-                  if (
-                    e.key === 'ArrowLeft' ||
-                    e.key === 'ArrowRight' ||
-                    e.key === 'Home' ||
-                    e.key === 'End'
-                  ) {
-                    commitSeek(Number((e.target as HTMLInputElement).value));
-                  }
-                }}
-                style={{
-                  background: `linear-gradient(to right, rgb(var(--accent)) 0%, rgb(var(--accent)) ${progressPct}%, rgb(var(--border-line) / 0.75) ${progressPct}%, rgb(var(--border-line) / 0.75) 100%)`,
-                }}
-                className="audio-progress-slider w-full cursor-pointer"
-              />
-            </div>
-
-            <span className="text-[11px] font-mono text-muted w-10 shrink-0">
-              {formatDuration(cutDuration)}
-            </span>
-
-            <Tip label="从头重播">
-              <button
-                type="button"
-                onClick={() => commitSeek(0)}
-                aria-label="从头重播"
-                className="p-1 rounded-md text-muted hover:text-accent hover:bg-accent-soft transition-colors shrink-0"
-              >
-                <RotateCcw className="w-3 h-3" />
-              </button>
-            </Tip>
-          </>
-        ) : (
-          <div className="flex items-center justify-between gap-2 w-full text-[11px] text-muted">
-            <span className="font-mono">已播 {formatDuration(displayTime)}</span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => commitSeek(Math.max(0, elapsed - 15))}
-                className="px-2 py-0.5 rounded-md bg-surface border border-line hover:border-accent/40 hover:text-ink"
-              >
-                -15s
-              </button>
-              <button
-                type="button"
-                onClick={() => commitSeek(elapsed + 15)}
-                className="px-2 py-0.5 rounded-md bg-surface border border-line hover:border-accent/40 hover:text-ink"
-              >
-                +15s
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-
+    return (
       <div
-        className={`flex items-center ${
-          compact ? 'justify-between' : 'justify-end sm:pl-3 sm:border-l border-line/60'
-        } gap-2 shrink-0`}
+        className={`flex ${
+          compact ? 'flex-col gap-1.5' : 'flex-col sm:flex-row sm:items-center gap-2 sm:gap-3'
+        } pt-1.5 border-t border-line/50`}
       >
-        {useNativeMedia ? (
+        <div className="flex items-center gap-2 flex-1 min-w-0">
+          {cutDuration ? (
+            <>
+              <span className="text-[11px] font-mono text-muted w-10 text-right shrink-0">
+                {formatDuration(displayTime)}
+              </span>
+
+              <div className="relative flex-1 flex items-center">
+                <input
+                  type="range"
+                  min={0}
+                  max={cutDuration}
+                  step={1}
+                  value={Math.min(displayTime, cutDuration)}
+                  aria-label="播放进度跳转"
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    draggingSecRef.current = val;
+                    setDraggingSec(val);
+                  }}
+                  onPointerUp={(e) => {
+                    commitSeek(Number((e.target as HTMLInputElement).value));
+                  }}
+                  onMouseUp={(e) => {
+                    if (draggingSecRef.current !== null) {
+                      commitSeek(Number((e.target as HTMLInputElement).value));
+                    }
+                  }}
+                  onTouchEnd={() => {
+                    if (draggingSecRef.current !== null) {
+                      commitSeek(draggingSecRef.current);
+                    }
+                  }}
+                  onKeyUp={(e) => {
+                    if (
+                      e.key === 'ArrowLeft' ||
+                      e.key === 'ArrowRight' ||
+                      e.key === 'Home' ||
+                      e.key === 'End'
+                    ) {
+                      commitSeek(Number((e.target as HTMLInputElement).value));
+                    }
+                  }}
+                  style={{
+                    background: `linear-gradient(to right, rgb(var(--accent)) 0%, rgb(var(--accent)) ${progressPct}%, rgb(var(--border-line) / 0.75) ${progressPct}%, rgb(var(--border-line) / 0.75) 100%)`,
+                  }}
+                  className="audio-progress-slider w-full cursor-pointer"
+                />
+              </div>
+
+              <span className="text-[11px] font-mono text-muted w-10 shrink-0">
+                {formatDuration(cutDuration)}
+              </span>
+
+              <Tip label="从头重播">
+                <button
+                  type="button"
+                  onClick={() => commitSeek(0)}
+                  aria-label="从头重播"
+                  className="p-1 rounded-md text-muted hover:text-accent hover:bg-accent-soft transition-colors shrink-0"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                </button>
+              </Tip>
+            </>
+          ) : (
+            <div className="flex items-center justify-between gap-2 w-full text-[11px] text-muted">
+              <span className="font-mono">已播 {formatDuration(displayTime)}</span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => commitSeek(Math.max(0, elapsed - 15))}
+                  className="px-2 py-0.5 rounded-md bg-surface border border-line hover:border-accent/40 hover:text-ink"
+                >
+                  -15s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => commitSeek(elapsed + 15)}
+                  className="px-2 py-0.5 rounded-md bg-surface border border-line hover:border-accent/40 hover:text-ink"
+                >
+                  +15s
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div
+          className={`flex items-center ${
+            compact ? 'justify-between' : 'justify-end sm:pl-3 sm:border-l border-line/60'
+          } gap-2 shrink-0`}
+        >
           <div className="flex items-center gap-1.5">
             <Tip label={effectiveVolPct === 0 ? '取消静音' : '静音'}>
               <button
@@ -985,44 +1061,37 @@ export function BiliPlayerDock({
               {effectiveVolPct}%
             </span>
           </div>
-        ) : (
-          <Tip label="当前为外链兼容模式，点小窗或显示画面可调音量" align="right">
-            <span className="inline-flex items-center gap-1 text-[11px] text-muted px-2 py-0.5 rounded-md bg-base/70 border border-line/60">
-              <Volume2 className="w-3 h-3 opacity-70" />
-              <span>画面内调音量</span>
-            </span>
-          </Tip>
-        )}
 
-        {useNativeMedia && !compact && !isAudio && (
-          <div className="inline-flex items-center rounded-lg border border-line bg-base/80 p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => handleSwitchQuality(64)}
-              className={`px-2 py-0.5 rounded-md transition-colors ${
-                quality === 64
-                  ? 'bg-accent text-accent-ink font-medium'
-                  : 'text-muted hover:text-ink'
-              }`}
-            >
-              720P
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSwitchQuality(16)}
-              className={`px-2 py-0.5 rounded-md transition-colors ${
-                quality === 16
-                  ? 'bg-accent text-accent-ink font-medium'
-                  : 'text-muted hover:text-ink'
-              }`}
-            >
-              360P
-            </button>
-          </div>
-        )}
+          {!compact && !isAudio && (
+            <div className="inline-flex items-center rounded-lg border border-line bg-base/80 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => handleSwitchQuality(64)}
+                className={`px-2 py-0.5 rounded-md transition-colors ${
+                  quality === 64
+                    ? 'bg-accent text-accent-ink font-medium'
+                    : 'text-muted hover:text-ink'
+                }`}
+              >
+                720P
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchQuality(16)}
+                className={`px-2 py-0.5 rounded-md transition-colors ${
+                  quality === 16
+                    ? 'bg-accent text-accent-ink font-medium'
+                    : 'text-muted hover:text-ink'
+                }`}
+              >
+                360P
+              </button>
+            </div>
+          )}
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <div
@@ -1156,35 +1225,39 @@ export function BiliPlayerDock({
                 </>
               )}
 
-              <Tip label="收起为底部听歌条（零卡顿）">
-                <button
-                  type="button"
-                  onClick={() => onChangeView('audio')}
-                  aria-label="仅听歌"
-                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-accent bg-accent-soft/80 hover:bg-accent hover:text-accent-ink transition-colors"
-                >
-                  <Headphones className="w-3.5 h-3.5" />
-                  <span className={isMini ? 'hidden' : 'hidden sm:inline'}>仅听歌</span>
-                </button>
-              </Tip>
+              {!(isMobile && !useNativeMedia && !isProbingProxy) && (
+                <>
+                  <Tip label="收起为底部听歌条（零卡顿）">
+                    <button
+                      type="button"
+                      onClick={() => onChangeView('audio')}
+                      aria-label="仅听歌"
+                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-accent bg-accent-soft/80 hover:bg-accent hover:text-accent-ink transition-colors"
+                    >
+                      <Headphones className="w-3.5 h-3.5" />
+                      <span className={isMini ? 'hidden' : 'hidden sm:inline'}>仅听歌</span>
+                    </button>
+                  </Tip>
 
-              <Tip label={isMini ? '展开大窗' : '收起小窗（零卡顿）'}>
-                <button
-                  type="button"
-                  onClick={() => onChangeView(isMini ? 'modal' : 'mini')}
-                  aria-label={isMini ? '展开大窗' : '收起小窗'}
-                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-muted hover:text-ink hover:bg-surface-hover transition-colors"
-                >
-                  {isMini ? (
-                    <Maximize2 className="w-3.5 h-3.5" />
-                  ) : (
-                    <>
-                      <Minimize2 className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">收起小窗</span>
-                    </>
-                  )}
-                </button>
-              </Tip>
+                  <Tip label={isMini ? '展开大窗' : '收起小窗（零卡顿）'}>
+                    <button
+                      type="button"
+                      onClick={() => onChangeView(isMini ? 'modal' : 'mini')}
+                      aria-label={isMini ? '展开大窗' : '收起小窗'}
+                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-muted hover:text-ink hover:bg-surface-hover transition-colors"
+                    >
+                      {isMini ? (
+                        <Maximize2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <>
+                          <Minimize2 className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">收起小窗</span>
+                        </>
+                      )}
+                    </button>
+                  </Tip>
+                </>
+              )}
 
               <Tip label="关闭播放器" align="right">
                 <button
@@ -1220,7 +1293,14 @@ export function BiliPlayerDock({
           >
             {/* Mobile audio mode renders a pure <audio> element (no <video> in DOM, ~2 MB DASH stream) */}
             {/* Desktop keeps a single persistent <video> across audio/mini/modal for 0ms stutter switching */}
-            {usePureAudioElement ? (
+            {isProbingProxy ? (
+              !isAudio && (
+                <div className="relative w-full aspect-video max-h-[66vh] bg-black shrink-0 flex flex-col items-center justify-center gap-2 text-white/80 text-xs">
+                  <Loader2 className="w-7 h-7 animate-spin" />
+                  <span>正在检测播放线路...</span>
+                </div>
+              )
+            ) : usePureAudioElement ? (
               <audio
                 ref={(el) => {
                   mediaRef.current = el;
@@ -1332,19 +1412,6 @@ export function BiliPlayerDock({
                       </div>
                     )}
                   </>
-                ) : isPaused ? (
-                  !isAudio && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-gradient-to-br from-black/90 to-base/30 text-white">
-                      <button
-                        type="button"
-                        onClick={togglePause}
-                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold bg-accent text-accent-ink shadow-glow hover:opacity-95 transition-opacity"
-                      >
-                        <Play className="w-4 h-4 fill-current" />
-                        <span>继续播放（{formatDuration(elapsed)}）</span>
-                      </button>
-                    </div>
-                  )
                 ) : (
                   <iframe
                     key={`iframe-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}-${seekNonce}`}
@@ -1401,7 +1468,7 @@ export function BiliPlayerDock({
                                 : 'bg-amber-500/12 text-amber-600 border-amber-500/30'
                           }`}
                         >
-                          {useNativeMedia && mediaLoading && !isPaused && (
+                          {(isProbingProxy || (useNativeMedia && mediaLoading && !isPaused)) && (
                             <Loader2 className="w-2.5 h-2.5 animate-spin" />
                           )}
                           <span>{statusBadgeText}</span>
@@ -1433,20 +1500,22 @@ export function BiliPlayerDock({
                         </button>
                       </Tip>
 
-                      <Tip label={isPaused ? '继续播放' : '暂停播放'}>
-                        <button
-                          type="button"
-                          onClick={togglePause}
-                          aria-label={isPaused ? '继续播放' : '暂停播放'}
-                          className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-accent text-accent-ink hover:opacity-90 shadow-sm transition-all"
-                        >
-                          {isPaused ? (
-                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                          ) : (
-                            <Pause className="w-3.5 h-3.5 fill-current" />
-                          )}
-                        </button>
-                      </Tip>
+                      {useNativeMedia && (
+                        <Tip label={isPaused ? '继续播放' : '暂停播放'}>
+                          <button
+                            type="button"
+                            onClick={togglePause}
+                            aria-label={isPaused ? '继续播放' : '暂停播放'}
+                            className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-accent text-accent-ink hover:opacity-90 shadow-sm transition-all"
+                          >
+                            {isPaused ? (
+                              <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                            ) : (
+                              <Pause className="w-3.5 h-3.5 fill-current" />
+                            )}
+                          </button>
+                        </Tip>
+                      )}
 
                       <Tip label={isMultiPartSolo ? '下一P' : '下一首'}>
                         <button
@@ -1636,20 +1705,22 @@ export function BiliPlayerDock({
                         <SkipBack className="w-3.5 h-3.5" />
                       </button>
                     </Tip>
-                    <Tip label={isPaused ? '继续播放' : '暂停播放'}>
-                      <button
-                        type="button"
-                        onClick={togglePause}
-                        aria-label={isPaused ? '继续播放' : '暂停播放'}
-                        className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-accent text-accent-ink hover:opacity-90 shadow-sm transition-all"
-                      >
-                        {isPaused ? (
-                          <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                        ) : (
-                          <Pause className="w-3.5 h-3.5 fill-current" />
-                        )}
-                      </button>
-                    </Tip>
+                    {useNativeMedia && (
+                      <Tip label={isPaused ? '继续播放' : '暂停播放'}>
+                        <button
+                          type="button"
+                          onClick={togglePause}
+                          aria-label={isPaused ? '继续播放' : '暂停播放'}
+                          className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-accent text-accent-ink hover:opacity-90 shadow-sm transition-all"
+                        >
+                          {isPaused ? (
+                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                          ) : (
+                            <Pause className="w-3.5 h-3.5 fill-current" />
+                          )}
+                        </button>
+                      </Tip>
+                    )}
                     <Tip label={isMultiPartSolo ? '下一P' : '下一首'}>
                       <button
                         type="button"
@@ -1712,9 +1783,13 @@ export function BiliPlayerDock({
 
                 {renderTimelineAndVolume(isMini)}
 
-                {isModal && (
+                {isModal && (useNativeMedia || song.note) && (
                   <div className="text-[11px] text-muted flex flex-wrap items-center justify-between gap-2">
-                    <span>提示：空格暂停/继续，← / → 快退/快进 5 秒，双击画面全屏</span>
+                    {useNativeMedia && (
+                      <span className="hidden sm:inline">
+                        提示：空格暂停/继续，← / → 快退/快进 5 秒，双击画面全屏
+                      </span>
+                    )}
                     {song.note && (
                       <span className="truncate max-w-md italic text-ink/70">“{song.note}”</span>
                     )}
