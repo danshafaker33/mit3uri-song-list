@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { ReactNode, SyntheticEvent } from 'react';
 import {
   Copy,
   ExternalLink,
@@ -26,6 +26,7 @@ import {
 import type { PlayerView, PlayMode, Song } from '../types/song';
 import {
   formatDuration,
+  getBiliAudioProxyUrl,
   getBiliEmbedUrl,
   getBiliVideoProxyUrl,
   getBiliWatchUrl,
@@ -35,6 +36,19 @@ const VOLUME_STORAGE_KEY = 'my-song-list:volume:v1';
 const QUALITY_STORAGE_KEY = 'my-song-list:qn:v1';
 
 type VideoQuality = 64 | 16; // 64 = 720P, 16 = 360P
+
+function detectMobileDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (
+    /Android|iPhone|iPad|iPod|Mobile|VivoBrowser|HeyTapBrowser|MiuiBrowser|HuaweiBrowser|UCBrowser|Quark|MQQBrowser|MicroMessenger/i.test(
+      ua,
+    )
+  ) {
+    return true;
+  }
+  return Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+}
 
 function getInitialVolume(): number {
   if (typeof window === 'undefined') return 0.8;
@@ -48,7 +62,9 @@ function getInitialVolume(): number {
 function getInitialQuality(): VideoQuality {
   if (typeof window === 'undefined') return 64;
   const raw = window.localStorage.getItem(QUALITY_STORAGE_KEY);
-  return raw === '16' ? 16 : 64;
+  if (raw === '16') return 16;
+  if (raw === '64') return 64;
+  return detectMobileDevice() ? 16 : 64;
 }
 
 interface TipProps {
@@ -153,12 +169,14 @@ export function BiliPlayerDock({
   onCopyTitle,
   onClose,
 }: BiliPlayerDockProps) {
-  const [queueOpen, setQueueOpen] = useState(true);
+  const [isMobile] = useState<boolean>(detectMobileDevice);
+  const [queueOpen, setQueueOpen] = useState(() => !detectMobileDevice());
   const [audioQueueOpen, setAudioQueueOpen] = useState(false);
   const audioQueueRef = useRef<HTMLDivElement>(null);
 
-  // Single unified native <video> handles audio bar, mini window, AND full modal!
-  const videoRef = useRef<HTMLVideoElement>(null);
+  // Desktop reuses a single unified <video>; mobile audio mode uses a pure <audio> stream
+  // to avoid mobile browser (vivo/Quark/UC/etc.) video hijacking and cut buffering bandwidth ~20x.
+  const mediaRef = useRef<HTMLMediaElement | null>(null);
   const videoStageRef = useRef<HTMLDivElement>(null);
   const clickTimerRef = useRef<number | null>(null);
   const [mediaFallback, setMediaFallback] = useState(false);
@@ -169,6 +187,7 @@ export function BiliPlayerDock({
   const [quality, setQuality] = useState<VideoQuality>(getInitialQuality);
   const lastNonZeroVolumeRef = useRef<number>(getInitialVolume() > 0 ? getInitialVolume() : 0.8);
   const pendingResumeSecRef = useRef<number>(0);
+  const latestTimeRef = useRef<number>(0);
 
   // Shared timeline / iframe-fallback state
   const [seekStart, setSeekStart] = useState(0);
@@ -182,17 +201,39 @@ export function BiliPlayerDock({
   const isMini = view === 'mini';
   const isAudio = view === 'audio';
   const useNativeMedia = !mediaFallback;
+  const usePureAudioElement = useNativeMedia && isMobile && isAudio;
 
   const safeCutIndex = song
     ? Math.min(Math.max(0, cutIndex), Math.max(0, song.bvids.length - 1))
     : 0;
   const currentCut = song?.bvids[safeCutIndex];
+  const trackKey = song && currentCut ? `${song.id}:${currentCut.bvid}:${currentCut.page ?? 1}` : '';
+  const prevTrackKeyRef = useRef<string>(trackKey);
+  const prevPureAudioRef = useRef<boolean>(usePureAudioElement);
   const cutDuration =
     useNativeMedia && nativeDuration && nativeDuration > 0
       ? Math.floor(nativeDuration)
       : currentCut?.duration && currentCut.duration > 0
         ? currentCut.duration
         : null;
+
+  // Carry playback timestamp when mobile switches between pure <audio> and <video>
+  useLayoutEffect(() => {
+    if (prevTrackKeyRef.current !== trackKey) {
+      prevTrackKeyRef.current = trackKey;
+      prevPureAudioRef.current = usePureAudioElement;
+      latestTimeRef.current = 0;
+      pendingResumeSecRef.current = 0;
+      return;
+    }
+    if (prevPureAudioRef.current !== usePureAudioElement) {
+      prevPureAudioRef.current = usePureAudioElement;
+      pendingResumeSecRef.current = latestTimeRef.current;
+      if (song && currentCut && useNativeMedia) {
+        setMediaLoading(true);
+      }
+    }
+  }, [trackKey, usePureAudioElement, song, currentCut, useNativeMedia]);
 
   // Persist volume & quality
   useEffect(() => {
@@ -214,13 +255,13 @@ export function BiliPlayerDock({
     }
   }, [quality]);
 
-  // Sync <video> volume whenever volume / mute / track changes
+  // Sync media element volume whenever volume / mute / track / element type changes
   useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.volume = isMuted ? 0 : volume;
-      videoRef.current.muted = isMuted;
+    if (mediaRef.current) {
+      mediaRef.current.volume = isMuted ? 0 : volume;
+      mediaRef.current.muted = isMuted;
     }
-  }, [volume, isMuted, useNativeMedia, song?.id, currentCut?.bvid, currentCut?.page, quality]);
+  }, [volume, isMuted, useNativeMedia, usePureAudioElement, song?.id, currentCut?.bvid, currentCut?.page, quality]);
 
   // Reset timeline, fallback & pause state when switching song or cut
   useEffect(() => {
@@ -234,6 +275,7 @@ export function BiliPlayerDock({
     setDraggingSec(null);
     draggingSecRef.current = null;
     pendingResumeSecRef.current = 0;
+    latestTimeRef.current = 0;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [song?.id, currentCut?.bvid, currentCut?.page]);
 
@@ -245,17 +287,18 @@ export function BiliPlayerDock({
       setMediaLoading(false);
       onPausedChange(false);
       pendingResumeSecRef.current = 0;
+      latestTimeRef.current = 0;
     }
   }, [song, onPausedChange]);
 
-  // Sync external pause/resume changes (e.g. clicking song card cover) with unified <video> / iframe
+  // Sync external pause/resume changes (e.g. clicking song card cover) with active media element / iframe
   useEffect(() => {
     const prevPaused = prevPausedRef.current;
     prevPausedRef.current = isPaused;
     if (!song || !currentCut || prevPaused === isPaused) return;
 
-    if (useNativeMedia && videoRef.current) {
-      const el = videoRef.current;
+    if (useNativeMedia && mediaRef.current) {
+      const el = mediaRef.current;
       if (isPaused) {
         if (!el.paused) el.pause();
       } else if (el.paused && el.readyState >= 1) {
@@ -314,18 +357,19 @@ export function BiliPlayerDock({
         artwork: [{ src: './mit3uri.webp', sizes: '256x256', type: 'image/webp' }],
       });
       navigator.mediaSession.setActionHandler('play', () => {
-        videoRef.current?.play().catch(() => {});
+        mediaRef.current?.play().catch(() => {});
         onPausedChange(false);
       });
       navigator.mediaSession.setActionHandler('pause', () => {
-        videoRef.current?.pause();
+        mediaRef.current?.pause();
         onPausedChange(true);
       });
       navigator.mediaSession.setActionHandler('previoustrack', () => onPrev());
       navigator.mediaSession.setActionHandler('nexttrack', () => onNext());
       navigator.mediaSession.setActionHandler('seekto', (details) => {
-        if (typeof details.seekTime === 'number' && videoRef.current) {
-          videoRef.current.currentTime = details.seekTime;
+        if (typeof details.seekTime === 'number' && mediaRef.current) {
+          mediaRef.current.currentTime = details.seekTime;
+          latestTimeRef.current = details.seekTime;
           setElapsed(details.seekTime);
         }
       });
@@ -373,24 +417,26 @@ export function BiliPlayerDock({
         e.preventDefault();
         const delta = e.key === 'ArrowLeft' ? -5 : 5;
         const baseTime =
-          useNativeMedia && videoRef.current && Number.isFinite(videoRef.current.currentTime)
-            ? videoRef.current.currentTime
+          useNativeMedia && mediaRef.current && Number.isFinite(mediaRef.current.currentTime)
+            ? mediaRef.current.currentTime
             : elapsed;
         const nextTime = cutDuration
           ? Math.min(Math.max(0, baseTime + delta), cutDuration)
           : Math.max(0, baseTime + delta);
-        if (useNativeMedia && videoRef.current) {
-          videoRef.current.currentTime = nextTime;
+        if (useNativeMedia && mediaRef.current) {
+          mediaRef.current.currentTime = nextTime;
+          latestTimeRef.current = nextTime;
           setElapsed(nextTime);
         } else {
           const sec = Math.floor(nextTime);
           setSeekStart(sec);
+          latestTimeRef.current = sec;
           setElapsed(sec);
           setSeekNonce((n) => n + 1);
         }
       } else if (e.key === ' ' && useNativeMedia) {
         e.preventDefault();
-        const el = videoRef.current;
+        const el = mediaRef.current;
         if (!el) return;
         if (el.paused) {
           el.play().catch(() => {});
@@ -427,11 +473,12 @@ export function BiliPlayerDock({
       ? Math.min(Math.max(0, Math.floor(targetSec)), cutDuration)
       : Math.max(0, Math.floor(targetSec));
 
-    if (useNativeMedia && videoRef.current) {
-      videoRef.current.currentTime = clamped;
+    latestTimeRef.current = clamped;
+    if (useNativeMedia && mediaRef.current) {
+      mediaRef.current.currentTime = clamped;
       setElapsed(clamped);
       if (isPaused) {
-        videoRef.current.play().catch(() => {});
+        mediaRef.current.play().catch(() => {});
         onPausedChange(false);
       }
     } else {
@@ -445,12 +492,12 @@ export function BiliPlayerDock({
   };
 
   const togglePause = () => {
-    if (useNativeMedia && videoRef.current) {
-      if (isPaused || videoRef.current.paused) {
-        videoRef.current.play().catch(() => {});
+    if (useNativeMedia && mediaRef.current) {
+      if (isPaused || mediaRef.current.paused) {
+        mediaRef.current.play().catch(() => {});
         onPausedChange(false);
       } else {
-        videoRef.current.pause();
+        mediaRef.current.pause();
         onPausedChange(true);
       }
       return;
@@ -489,10 +536,11 @@ export function BiliPlayerDock({
   const handleSwitchQuality = (nextQn: VideoQuality) => {
     if (nextQn === quality) return;
     const liveTime =
-      videoRef.current && Number.isFinite(videoRef.current.currentTime)
-        ? videoRef.current.currentTime
+      mediaRef.current && Number.isFinite(mediaRef.current.currentTime)
+        ? mediaRef.current.currentTime
         : elapsed;
     pendingResumeSecRef.current = liveTime;
+    latestTimeRef.current = liveTime;
     setMediaLoading(true);
     setQuality(nextQn);
   };
@@ -515,7 +563,9 @@ export function BiliPlayerDock({
     const stage = videoStageRef.current as
       | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
       | null;
-    const vid = videoRef.current as
+    const vid = (mediaRef.current instanceof HTMLVideoElement
+      ? mediaRef.current
+      : null) as
       | (HTMLVideoElement & {
           webkitRequestFullscreen?: () => Promise<void> | void;
           webkitEnterFullscreen?: () => void;
@@ -533,6 +583,58 @@ export function BiliPlayerDock({
     } else if (vid?.webkitEnterFullscreen) {
       vid.webkitEnterFullscreen();
     }
+  };
+
+  // Shared native media handlers for both <audio> (mobile audio mode) and <video>
+  const handleMediaLoadedMetadata = (e: SyntheticEvent<HTMLMediaElement>) => {
+    const el = e.currentTarget;
+    if (Number.isFinite(el.duration) && el.duration > 0) {
+      setNativeDuration(el.duration);
+    }
+    el.volume = isMuted ? 0 : volume;
+    el.muted = isMuted;
+    if (pendingResumeSecRef.current > 0) {
+      el.currentTime = Math.min(
+        pendingResumeSecRef.current,
+        Number.isFinite(el.duration)
+          ? Math.max(0, el.duration - 1)
+          : pendingResumeSecRef.current,
+      );
+      pendingResumeSecRef.current = 0;
+    }
+    if (!isPaused) {
+      el.play().catch(() => {
+        onPausedChange(true);
+      });
+    }
+  };
+
+  const handleMediaTimeUpdate = (e: SyntheticEvent<HTMLMediaElement>) => {
+    if (draggingSecRef.current !== null) return;
+    const t = e.currentTarget.currentTime;
+    latestTimeRef.current = t;
+    setElapsed(t);
+  };
+
+  const handleMediaEnded = () => {
+    if (playlist.length === 1 && song.bvids.length === 1) {
+      if (playMode === 'loop' && mediaRef.current) {
+        mediaRef.current.currentTime = 0;
+        latestTimeRef.current = 0;
+        mediaRef.current.play().catch(() => {});
+      } else {
+        onPausedChange(true);
+      }
+      return;
+    }
+    onNext();
+  };
+
+  const handleMediaError = () => {
+    setMediaLoading(false);
+    setSeekStart(Math.floor(latestTimeRef.current || elapsed));
+    setSeekNonce((n) => n + 1);
+    setMediaFallback(true);
   };
 
   // Delay single click slightly so double-click enters fullscreen instead of being swallowed by pause overlay
@@ -569,6 +671,7 @@ export function BiliPlayerDock({
   const isMultiPartSolo = playlist.length <= 1 && song.bvids.length > 1;
   const canStepTracks = playlist.length > 1 || song.bvids.length > 1;
   const embedUrl = getBiliEmbedUrl(currentCut, seekStart);
+  const audioProxyUrl = getBiliAudioProxyUrl(currentCut);
   const videoProxyUrl = getBiliVideoProxyUrl(currentCut, quality);
   const watchUrl = getBiliWatchUrl(currentCut);
   const currentCutLabel = currentCut.label || `版本 ${safeCutIndex + 1}`;
@@ -578,9 +681,11 @@ export function BiliPlayerDock({
     : useNativeMedia
       ? mediaLoading
         ? '缓冲中...'
-        : quality === 64
-          ? '原生 720P'
-          : '原生 360P'
+        : usePureAudioElement
+          ? '纯音频'
+          : quality === 64
+            ? '原生 720P'
+            : '原生 360P'
       : '外链兼容';
 
   const renderQueueItems = (onPicked?: () => void) =>
@@ -1046,146 +1151,143 @@ export function BiliPlayerDock({
                 : 'flex-1 min-w-0 flex flex-col bg-surface-elevated'
             }
           >
-            {/* Unified native <video> element — NEVER unmounts between audio/mini/modal! */}
-            {/* Volume, progress, pause, and buffering stay 100% synced with 0ms stutter! */}
-            <div
-              ref={videoStageRef}
-              className={
-                isAudio
-                  ? 'fixed -left-[9999px] bottom-0 w-[320px] h-[180px] opacity-0 pointer-events-none'
-                  : isModal
-                    ? 'relative w-full aspect-video max-h-[66vh] bg-black shrink-0 group/video'
-                    : 'relative w-full aspect-video bg-black shrink-0 group/video'
-              }
-            >
-              {useNativeMedia ? (
-                <>
-                  <video
-                    ref={videoRef}
-                    key={`video-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}-${quality}`}
-                    src={videoProxyUrl}
-                    preload="auto"
-                    playsInline
-                    onClick={handleVideoClick}
-                    onDoubleClick={handleVideoDoubleClick}
-                    onLoadStart={() => setMediaLoading(true)}
-                    onLoadedMetadata={(e) => {
-                      const el = e.currentTarget;
-                      if (Number.isFinite(el.duration) && el.duration > 0) {
-                        setNativeDuration(el.duration);
-                      }
-                      el.volume = isMuted ? 0 : volume;
-                      el.muted = isMuted;
-                      if (pendingResumeSecRef.current > 0) {
-                        el.currentTime = Math.min(
-                          pendingResumeSecRef.current,
-                          Number.isFinite(el.duration)
-                            ? Math.max(0, el.duration - 1)
-                            : pendingResumeSecRef.current,
-                        );
-                        pendingResumeSecRef.current = 0;
-                      }
-                      if (!isPaused) {
-                        el.play().catch(() => {
-                          onPausedChange(true);
-                        });
-                      }
-                    }}
-                    onCanPlay={() => setMediaLoading(false)}
-                    onWaiting={() => setMediaLoading(true)}
-                    onPlaying={() => {
-                      setMediaLoading(false);
-                      onPausedChange(false);
-                    }}
-                    onPause={() => setMediaLoading(false)}
-                    onTimeUpdate={(e) => {
-                      if (draggingSecRef.current !== null) return;
-                      setElapsed(e.currentTarget.currentTime);
-                    }}
-                    onEnded={() => {
-                      if (playlist.length === 1 && song.bvids.length === 1) {
-                        if (playMode === 'loop' && videoRef.current) {
-                          videoRef.current.currentTime = 0;
-                          videoRef.current.play().catch(() => {});
-                        } else {
-                          onPausedChange(true);
-                        }
-                        return;
-                      }
-                      onNext();
-                    }}
-                    onError={() => {
-                      setMediaLoading(false);
-                      setSeekStart(Math.floor(elapsed));
-                      setSeekNonce((n) => n + 1);
-                      setMediaFallback(true);
-                    }}
-                    className="w-full h-full object-contain cursor-pointer"
-                  />
-
-                  {/* Subtle overlay when buffering or paused inside video views */}
-                  {!isAudio && mediaLoading && !isPaused && (
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/30 pointer-events-none">
-                      <Loader2 className="w-8 h-8 text-white animate-spin" />
-                    </div>
-                  )}
-
-                  {!isAudio && isPaused && (
-                    <button
-                      type="button"
+            {/* Mobile audio mode renders a pure <audio> element (no <video> in DOM, ~2 MB DASH stream) */}
+            {/* Desktop keeps a single persistent <video> across audio/mini/modal for 0ms stutter switching */}
+            {usePureAudioElement ? (
+              <audio
+                ref={(el) => {
+                  mediaRef.current = el;
+                }}
+                key={`audio-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}`}
+                src={audioProxyUrl}
+                preload="auto"
+                autoPlay={!isPaused}
+                onLoadStart={() => setMediaLoading(true)}
+                onLoadedMetadata={handleMediaLoadedMetadata}
+                onCanPlay={() => setMediaLoading(false)}
+                onWaiting={() => setMediaLoading(true)}
+                onPlaying={() => {
+                  setMediaLoading(false);
+                  onPausedChange(false);
+                }}
+                onPause={() => setMediaLoading(false)}
+                onTimeUpdate={handleMediaTimeUpdate}
+                onEnded={handleMediaEnded}
+                onError={handleMediaError}
+                className="hidden"
+              />
+            ) : (
+              <div
+                ref={videoStageRef}
+                className={
+                  isAudio
+                    ? 'fixed -left-[9999px] bottom-0 w-[320px] h-[180px] opacity-0 pointer-events-none'
+                    : isModal
+                      ? 'relative w-full aspect-video max-h-[66vh] bg-black shrink-0 group/video'
+                      : 'relative w-full aspect-video bg-black shrink-0 group/video'
+                }
+              >
+                {useNativeMedia ? (
+                  <>
+                    <video
+                      ref={(el) => {
+                        mediaRef.current = el;
+                      }}
+                      key={`video-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}-${quality}`}
+                      src={videoProxyUrl}
+                      preload="auto"
+                      autoPlay={!isPaused}
+                      playsInline
+                      controlsList="nodownload"
+                      disableRemotePlayback
+                      disablePictureInPicture={isMobile}
+                      {...({
+                        'webkit-playsinline': 'true',
+                        'x5-playsinline': 'true',
+                        'x5-video-player-type': 'h5-page',
+                        'x5-video-orientation': 'portrait',
+                      } as Record<string, string>)}
                       onClick={handleVideoClick}
                       onDoubleClick={handleVideoDoubleClick}
-                      aria-label="继续播放"
-                      className="absolute inset-0 flex items-center justify-center bg-black/35 hover:bg-black/45 transition-colors"
-                    >
-                      <span className="w-14 h-14 rounded-full bg-accent/90 text-accent-ink flex items-center justify-center shadow-glow">
-                        <Play className="w-6 h-6 fill-current ml-0.5" />
-                      </span>
-                    </button>
-                  )}
+                      onLoadStart={() => setMediaLoading(true)}
+                      onLoadedMetadata={handleMediaLoadedMetadata}
+                      onCanPlay={() => setMediaLoading(false)}
+                      onWaiting={() => setMediaLoading(true)}
+                      onPlaying={() => {
+                        setMediaLoading(false);
+                        onPausedChange(false);
+                      }}
+                      onPause={() => setMediaLoading(false)}
+                      onTimeUpdate={handleMediaTimeUpdate}
+                      onEnded={handleMediaEnded}
+                      onError={handleMediaError}
+                      className="w-full h-full object-contain cursor-pointer"
+                    />
 
-                  {/* Fullscreen button on hover in modal/mini */}
-                  {!isAudio && (
-                    <div className="absolute bottom-2.5 right-2.5 opacity-0 group-hover/video:opacity-100 transition-opacity">
+                    {/* Subtle overlay when buffering or paused inside video views */}
+                    {!isAudio && mediaLoading && !isPaused && (
+                      <div className="absolute inset-0 flex items-center justify-center bg-black/30 pointer-events-none">
+                        <Loader2 className="w-8 h-8 text-white animate-spin" />
+                      </div>
+                    )}
+
+                    {!isAudio && isPaused && (
                       <button
                         type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleFullscreen();
-                        }}
-                        aria-label="全屏播放"
-                        className="p-2 rounded-lg bg-black/60 hover:bg-black/80 text-white backdrop-blur-sm transition-colors"
+                        onClick={handleVideoClick}
+                        onDoubleClick={handleVideoDoubleClick}
+                        aria-label="继续播放"
+                        className="absolute inset-0 flex items-center justify-center bg-black/35 hover:bg-black/45 transition-colors"
                       >
-                        <Maximize className="w-4 h-4" />
+                        <span className="w-14 h-14 rounded-full bg-accent/90 text-accent-ink flex items-center justify-center shadow-glow">
+                          <Play className="w-6 h-6 fill-current ml-0.5" />
+                        </span>
+                      </button>
+                    )}
+
+                    {/* Fullscreen button on hover in modal/mini */}
+                    {!isAudio && (
+                      <div className="absolute bottom-2.5 right-2.5 opacity-0 group-hover/video:opacity-100 transition-opacity">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleFullscreen();
+                          }}
+                          aria-label="全屏播放"
+                          className="p-2 rounded-lg bg-black/60 hover:bg-black/80 text-white backdrop-blur-sm transition-colors"
+                        >
+                          <Maximize className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </>
+                ) : isPaused ? (
+                  !isAudio && (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-gradient-to-br from-black/90 to-base/30 text-white">
+                      <button
+                        type="button"
+                        onClick={togglePause}
+                        className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold bg-accent text-accent-ink shadow-glow hover:opacity-95 transition-opacity"
+                      >
+                        <Play className="w-4 h-4 fill-current" />
+                        <span>继续播放（{formatDuration(elapsed)}）</span>
                       </button>
                     </div>
-                  )}
-                </>
-              ) : isPaused ? (
-                !isAudio && (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-gradient-to-br from-black/90 to-base/30 text-white">
-                    <button
-                      type="button"
-                      onClick={togglePause}
-                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold bg-accent text-accent-ink shadow-glow hover:opacity-95 transition-opacity"
-                    >
-                      <Play className="w-4 h-4 fill-current" />
-                      <span>继续播放（{formatDuration(elapsed)}）</span>
-                    </button>
-                  </div>
-                )
-              ) : (
-                <iframe
-                  key={`iframe-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}-${seekNonce}`}
-                  src={embedUrl}
-                  title={`Bilibili Player - ${song.title} (${currentCut.bvid})`}
-                  allow="autoplay; fullscreen; picture-in-picture"
-                  allowFullScreen
-                  referrerPolicy="no-referrer-when-downgrade"
-                  className="absolute inset-0 w-full h-full border-0"
-                />
-              )}
-            </div>
+                  )
+                ) : (
+                  <iframe
+                    key={`iframe-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}-${seekNonce}`}
+                    src={embedUrl}
+                    title={`Bilibili Player - ${song.title} (${currentCut.bvid})`}
+                    allow="autoplay; fullscreen; picture-in-picture"
+                    allowFullScreen
+                    referrerPolicy="no-referrer-when-downgrade"
+                    className="absolute inset-0 w-full h-full border-0"
+                  />
+                )}
+              </div>
+            )}
 
             {/* Bottom Floating Audio-Only Bar UI */}
             {isAudio && (

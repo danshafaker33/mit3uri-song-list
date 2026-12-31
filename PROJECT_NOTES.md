@@ -46,7 +46,7 @@
 - **部署注意**：Cloudflare Pages / Vercel 支持上述代理，可直接启用原生播放；纯静态 GitHub Pages 无云函数，播放器会自动无感回退到 B站 `iframe`。
 
 ## 5. 关键实现细节与已解决的坑
-1. **统一单一原生 `<video>` 实例**：`audio` / `mini` / `modal` 全程复用同一个 `<video>`（仅切换 CSS，在 `audio` 模式下用 `fixed -left-[9999px] opacity-0` 而不是 `display:none`），确保切换零卡顿、音量/静音/进度/暂停 100% 同步，且支持站内 `720P / 360P` 切换和 Media Session 媒体键。
+1. **统一单一原生 `<video>` 实例 + 移动端纯 `<audio>` 优化**：桌面端 `audio` / `mini` / `modal` 全程复用同一个 `<video>`（仅切换 CSS，在 `audio` 模式下用 `fixed -left-[9999px] opacity-0` 而不是 `display:none`），确保切换零卡顿、音量/静音/进度/暂停 100% 同步，且支持站内 `720P / 360P` 切换和 Media Session 媒体键；移动端 `audio` 模式改用纯 `<audio>` 元素拉取 `/api/bili-audio`（DASH 音频流约 2 MB），彻底避免 vivo/夸克/UC 等国产手机浏览器劫持 `<video>` 弹出黑框视频浮窗并大幅加快加载，切换到视频视图（移动端默认 `360P` 且大窗默认收起队列）时自动续接 `currentTime`。
 2. **自定义向上气泡 `<Tip>`**：替换了播放器按钮的原生 `title` 属性（避免被可爱的自定义鼠标指针遮挡）。外层卡片使用 `overflow-visible` 防止裁剪；`<Tip>` 使用受控悬停 + 点击立即收起 + 2.2s 自动隐藏（**不要再加回 `group-focus-within`**，否则点击按钮后会一直卡在屏幕上）。
 3. **默认点击为「仅听歌」**：点击封面、歌名、「听歌」或「随便听听」默认进入底部 `audio` 模式；点击「看视频」切到 `modal`。`isPaused` 状态已提升至 `App.tsx`，卡片封面均衡器、右侧按钮、底部头像、分P列表动效全部同步暂停；点击已激活歌曲的封面/按钮直接切换暂停/续播，不重置分P。
 4. **快捷键**：
