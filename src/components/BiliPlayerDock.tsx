@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { ReactNode, SyntheticEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import {
   Copy,
   ExternalLink,
@@ -26,7 +26,6 @@ import {
 import type { PlayerView, PlayMode, Song } from '../types/song';
 import {
   formatDuration,
-  getBiliAudioProxyUrl,
   getBiliEmbedUrl,
   getBiliVideoProxyUrl,
   getBiliWatchUrl,
@@ -36,23 +35,6 @@ const VOLUME_STORAGE_KEY = 'my-song-list:volume:v1';
 const QUALITY_STORAGE_KEY = 'my-song-list:qn:v1';
 
 type VideoQuality = 64 | 16; // 64 = 720P, 16 = 360P
-type ProxyStatus = 'unknown' | 'ok' | 'blocked';
-
-// Cache probe result for the current page session so switching P1-P56 never waits/spins again
-let sessionProxyStatus: ProxyStatus = 'unknown';
-
-function detectMobileDevice(): boolean {
-  if (typeof window === 'undefined') return false;
-  const ua = navigator.userAgent || '';
-  if (
-    /Android|iPhone|iPad|iPod|Mobile|VivoBrowser|HeyTapBrowser|MiuiBrowser|HuaweiBrowser|UCBrowser|Quark|MQQBrowser|MicroMessenger/i.test(
-      ua,
-    )
-  ) {
-    return true;
-  }
-  return Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
-}
 
 function getInitialVolume(): number {
   if (typeof window === 'undefined') return 0.8;
@@ -66,9 +48,7 @@ function getInitialVolume(): number {
 function getInitialQuality(): VideoQuality {
   if (typeof window === 'undefined') return 64;
   const raw = window.localStorage.getItem(QUALITY_STORAGE_KEY);
-  if (raw === '16') return 16;
-  if (raw === '64') return 64;
-  return detectMobileDevice() ? 16 : 64;
+  return raw === '16' ? 16 : 64;
 }
 
 interface TipProps {
@@ -173,18 +153,15 @@ export function BiliPlayerDock({
   onCopyTitle,
   onClose,
 }: BiliPlayerDockProps) {
-  const [isMobile] = useState<boolean>(detectMobileDevice);
-  const [queueOpen, setQueueOpen] = useState(() => !detectMobileDevice());
+  const [queueOpen, setQueueOpen] = useState(true);
   const [audioQueueOpen, setAudioQueueOpen] = useState(false);
   const audioQueueRef = useRef<HTMLDivElement>(null);
 
-  // Desktop reuses a single unified <video>; mobile audio mode uses a pure <audio> stream
-  // to avoid mobile browser (vivo/Quark/UC/etc.) video hijacking and cut buffering bandwidth ~20x.
-  const mediaRef = useRef<HTMLMediaElement | null>(null);
+  // Single unified native <video> handles audio bar, mini window, AND full modal!
+  const videoRef = useRef<HTMLVideoElement>(null);
   const videoStageRef = useRef<HTMLDivElement>(null);
   const clickTimerRef = useRef<number | null>(null);
-  const [proxyStatus, setProxyStatus] = useState<ProxyStatus>(() => sessionProxyStatus);
-  const [mediaFallback, setMediaFallback] = useState(() => sessionProxyStatus === 'blocked');
+  const [mediaFallback, setMediaFallback] = useState(false);
   const [mediaLoading, setMediaLoading] = useState(false);
   const [nativeDuration, setNativeDuration] = useState<number | null>(null);
   const [volume, setVolume] = useState<number>(getInitialVolume);
@@ -192,7 +169,6 @@ export function BiliPlayerDock({
   const [quality, setQuality] = useState<VideoQuality>(getInitialQuality);
   const lastNonZeroVolumeRef = useRef<number>(getInitialVolume() > 0 ? getInitialVolume() : 0.8);
   const pendingResumeSecRef = useRef<number>(0);
-  const latestTimeRef = useRef<number>(0);
 
   // Shared timeline / iframe-fallback state
   const [seekStart, setSeekStart] = useState(0);
@@ -205,41 +181,18 @@ export function BiliPlayerDock({
   const isModal = view === 'modal';
   const isMini = view === 'mini';
   const isAudio = view === 'audio';
-  const useNativeMedia = proxyStatus === 'ok' && !mediaFallback;
-  const isProbingProxy = proxyStatus === 'unknown' && !mediaFallback;
-  const usePureAudioElement = useNativeMedia && isMobile && isAudio;
+  const useNativeMedia = !mediaFallback;
 
   const safeCutIndex = song
     ? Math.min(Math.max(0, cutIndex), Math.max(0, song.bvids.length - 1))
     : 0;
   const currentCut = song?.bvids[safeCutIndex];
-  const trackKey = song && currentCut ? `${song.id}:${currentCut.bvid}:${currentCut.page ?? 1}` : '';
-  const prevTrackKeyRef = useRef<string>(trackKey);
-  const prevPureAudioRef = useRef<boolean>(usePureAudioElement);
   const cutDuration =
     useNativeMedia && nativeDuration && nativeDuration > 0
       ? Math.floor(nativeDuration)
       : currentCut?.duration && currentCut.duration > 0
         ? currentCut.duration
         : null;
-
-  // Carry playback timestamp when mobile switches between pure <audio> and <video>
-  useLayoutEffect(() => {
-    if (prevTrackKeyRef.current !== trackKey) {
-      prevTrackKeyRef.current = trackKey;
-      prevPureAudioRef.current = usePureAudioElement;
-      latestTimeRef.current = 0;
-      pendingResumeSecRef.current = 0;
-      return;
-    }
-    if (prevPureAudioRef.current !== usePureAudioElement) {
-      prevPureAudioRef.current = usePureAudioElement;
-      pendingResumeSecRef.current = latestTimeRef.current;
-      if (song && currentCut && useNativeMedia) {
-        setMediaLoading(true);
-      }
-    }
-  }, [trackKey, usePureAudioElement, song, currentCut, useNativeMedia]);
 
   // Persist volume & quality
   useEffect(() => {
@@ -261,13 +214,13 @@ export function BiliPlayerDock({
     }
   }, [quality]);
 
-  // Sync media element volume whenever volume / mute / track / element type changes
+  // Sync <video> volume whenever volume / mute / track changes
   useEffect(() => {
-    if (mediaRef.current) {
-      mediaRef.current.volume = isMuted ? 0 : volume;
-      mediaRef.current.muted = isMuted;
+    if (videoRef.current) {
+      videoRef.current.volume = isMuted ? 0 : volume;
+      videoRef.current.muted = isMuted;
     }
-  }, [volume, isMuted, useNativeMedia, usePureAudioElement, song?.id, currentCut?.bvid, currentCut?.page, quality]);
+  }, [volume, isMuted, useNativeMedia, song?.id, currentCut?.bvid, currentCut?.page, quality]);
 
   // Reset timeline, fallback & pause state when switching song or cut
   useEffect(() => {
@@ -275,74 +228,14 @@ export function BiliPlayerDock({
     setSeekNonce(0);
     setElapsed(0);
     setNativeDuration(null);
-    setMediaFallback(sessionProxyStatus === 'blocked');
-    setMediaLoading(sessionProxyStatus !== 'blocked');
+    setMediaFallback(false);
+    setMediaLoading(true);
     onPausedChange(false);
     setDraggingSec(null);
     draggingSecRef.current = null;
     pendingResumeSecRef.current = 0;
-    latestTimeRef.current = 0;
-    if (sessionProxyStatus === 'blocked' && isMobile && isAudio) {
-      onChangeView('modal');
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [song?.id, currentCut?.bvid, currentCut?.page]);
-
-  // One-time fast proxy probe: if the edge node is blocked by Bilibili (e.g. HTTP 412),
-  // switch immediately to Bilibili iframe for the whole session without stalling on every cut.
-  useEffect(() => {
-    if (!song || !currentCut || proxyStatus !== 'unknown') return;
-    let cancelled = false;
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 4500);
-    const probeUrl =
-      isMobile && isAudio
-        ? getBiliAudioProxyUrl(currentCut)
-        : getBiliVideoProxyUrl(currentCut, quality);
-
-    (async () => {
-      try {
-        const resp = await fetch(probeUrl, {
-          headers: { Range: 'bytes=0-1' },
-          signal: controller.signal,
-        });
-        const ct = resp.headers.get('content-type') || '';
-        const ok = (resp.ok || resp.status === 206) && /^(audio|video)\//i.test(ct);
-        resp.body?.cancel().catch(() => {});
-        if (cancelled) return;
-        if (ok) {
-          sessionProxyStatus = 'ok';
-          setProxyStatus('ok');
-        } else {
-          sessionProxyStatus = 'blocked';
-          setProxyStatus('blocked');
-          setMediaFallback(true);
-          setMediaLoading(false);
-          if (isMobile && isAudio) {
-            onChangeView('modal');
-          }
-        }
-      } catch {
-        if (cancelled) return;
-        sessionProxyStatus = 'blocked';
-        setProxyStatus('blocked');
-        setMediaFallback(true);
-        setMediaLoading(false);
-        if (isMobile && isAudio) {
-          onChangeView('modal');
-        }
-      } finally {
-        window.clearTimeout(timeoutId);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timeoutId);
-      controller.abort();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [song?.id, currentCut?.bvid, currentCut?.page, proxyStatus, isMobile, isAudio]);
 
   // Clear pending resume anchor when player closes
   useEffect(() => {
@@ -352,82 +245,41 @@ export function BiliPlayerDock({
       setMediaLoading(false);
       onPausedChange(false);
       pendingResumeSecRef.current = 0;
-      latestTimeRef.current = 0;
     }
   }, [song, onPausedChange]);
 
-  // Sync external pause/resume changes (e.g. clicking song card cover) with active native media element
+  // Sync external pause/resume changes (e.g. clicking song card cover) with unified <video> / iframe
   useEffect(() => {
     const prevPaused = prevPausedRef.current;
     prevPausedRef.current = isPaused;
     if (!song || !currentCut || prevPaused === isPaused) return;
 
-    if (useNativeMedia && mediaRef.current) {
-      const el = mediaRef.current;
+    if (useNativeMedia && videoRef.current) {
+      const el = videoRef.current;
       if (isPaused) {
         if (!el.paused) el.pause();
       } else if (el.paused && el.readyState >= 1) {
         el.play().catch(() => {});
       }
+    } else if (!isPaused) {
+      setSeekStart(Math.floor(elapsed));
+      setSeekNonce((n) => n + 1);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPaused, useNativeMedia]);
 
-  // Kick-start native media loading/playback on mobile browsers where async mounted elements may stall
+  // Fallback estimated timer for iframe mode only
   useEffect(() => {
-    if (!song || !currentCut || !useNativeMedia || isPaused) return;
-    const el = mediaRef.current;
-    if (!el) return;
-    let cancelled = false;
-
-    if (el.readyState === 0) {
-      try {
-        el.load();
-      } catch {
-        // Ignore load errors
-      }
-    }
-    const playPromise = el.play();
-    if (playPromise && typeof playPromise.catch === 'function') {
-      playPromise.catch((err) => {
-        if (!cancelled && err instanceof Error && err.name === 'NotAllowedError') {
-          setMediaLoading(false);
-          onPausedChange(true);
-        }
+    if (!song || !currentCut || isPaused || useNativeMedia) return;
+    const timer = window.setInterval(() => {
+      if (draggingSecRef.current !== null) return;
+      setElapsed((prev) => {
+        if (cutDuration && prev >= cutDuration) return cutDuration;
+        return prev + 1;
       });
-    }
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trackKey, useNativeMedia, usePureAudioElement, quality]);
-
-  // 8s loading watchdog: never stay stuck spinning on "缓冲中..." on mobile or blocked nodes
-  useEffect(() => {
-    if (!song || !currentCut || !useNativeMedia || !mediaLoading || isPaused) return;
-    const timer = window.setTimeout(() => {
-      const el = mediaRef.current;
-      if (el && el.readyState >= 2 && !el.paused) {
-        setMediaLoading(false);
-        return;
-      }
-      setMediaLoading(false);
-      setSeekStart(Math.floor(latestTimeRef.current));
-      setSeekNonce((n) => n + 1);
-      setMediaFallback(true);
-      if (isMobile && isAudio) {
-        onChangeView('modal');
-      }
-    }, 8000);
-    return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [trackKey, useNativeMedia, usePureAudioElement, quality, mediaLoading, isPaused, isMobile, isAudio]);
-
-  // Disable fake timer in iframe mode: Bilibili's cross-origin iframe cannot report real playback progress
-  useEffect(() => {
-    if (!song || !currentCut || !useNativeMedia) return;
-    return undefined;
-  }, [song?.id, currentCut?.bvid, currentCut?.page, useNativeMedia]);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [song?.id, currentCut?.bvid, currentCut?.page, seekNonce, cutDuration, isPaused, useNativeMedia]);
 
   // Click-outside or Esc to dismiss upward 分P / queue popover
   useEffect(() => {
@@ -462,19 +314,18 @@ export function BiliPlayerDock({
         artwork: [{ src: './mit3uri.webp', sizes: '256x256', type: 'image/webp' }],
       });
       navigator.mediaSession.setActionHandler('play', () => {
-        mediaRef.current?.play().catch(() => {});
+        videoRef.current?.play().catch(() => {});
         onPausedChange(false);
       });
       navigator.mediaSession.setActionHandler('pause', () => {
-        mediaRef.current?.pause();
+        videoRef.current?.pause();
         onPausedChange(true);
       });
       navigator.mediaSession.setActionHandler('previoustrack', () => onPrev());
       navigator.mediaSession.setActionHandler('nexttrack', () => onNext());
       navigator.mediaSession.setActionHandler('seekto', (details) => {
-        if (typeof details.seekTime === 'number' && mediaRef.current) {
-          mediaRef.current.currentTime = details.seekTime;
-          latestTimeRef.current = details.seekTime;
+        if (typeof details.seekTime === 'number' && videoRef.current) {
+          videoRef.current.currentTime = details.seekTime;
           setElapsed(details.seekTime);
         }
       });
@@ -522,26 +373,24 @@ export function BiliPlayerDock({
         e.preventDefault();
         const delta = e.key === 'ArrowLeft' ? -5 : 5;
         const baseTime =
-          useNativeMedia && mediaRef.current && Number.isFinite(mediaRef.current.currentTime)
-            ? mediaRef.current.currentTime
+          useNativeMedia && videoRef.current && Number.isFinite(videoRef.current.currentTime)
+            ? videoRef.current.currentTime
             : elapsed;
         const nextTime = cutDuration
           ? Math.min(Math.max(0, baseTime + delta), cutDuration)
           : Math.max(0, baseTime + delta);
-        if (useNativeMedia && mediaRef.current) {
-          mediaRef.current.currentTime = nextTime;
-          latestTimeRef.current = nextTime;
+        if (useNativeMedia && videoRef.current) {
+          videoRef.current.currentTime = nextTime;
           setElapsed(nextTime);
         } else {
           const sec = Math.floor(nextTime);
           setSeekStart(sec);
-          latestTimeRef.current = sec;
           setElapsed(sec);
           setSeekNonce((n) => n + 1);
         }
       } else if (e.key === ' ' && useNativeMedia) {
         e.preventDefault();
-        const el = mediaRef.current;
+        const el = videoRef.current;
         if (!el) return;
         if (el.paused) {
           el.play().catch(() => {});
@@ -578,12 +427,11 @@ export function BiliPlayerDock({
       ? Math.min(Math.max(0, Math.floor(targetSec)), cutDuration)
       : Math.max(0, Math.floor(targetSec));
 
-    latestTimeRef.current = clamped;
-    if (useNativeMedia && mediaRef.current) {
-      mediaRef.current.currentTime = clamped;
+    if (useNativeMedia && videoRef.current) {
+      videoRef.current.currentTime = clamped;
       setElapsed(clamped);
       if (isPaused) {
-        mediaRef.current.play().catch(() => {});
+        videoRef.current.play().catch(() => {});
         onPausedChange(false);
       }
     } else {
@@ -597,20 +445,12 @@ export function BiliPlayerDock({
   };
 
   const togglePause = () => {
-    if (useNativeMedia && mediaRef.current) {
-      if (isPaused || mediaRef.current.paused) {
-        if (mediaRef.current.readyState < 2) {
-          setMediaLoading(true);
-        }
-        mediaRef.current.play().catch((err) => {
-          if (err instanceof Error && err.name === 'NotAllowedError') {
-            setMediaLoading(false);
-            onPausedChange(true);
-          }
-        });
+    if (useNativeMedia && videoRef.current) {
+      if (isPaused || videoRef.current.paused) {
+        videoRef.current.play().catch(() => {});
         onPausedChange(false);
       } else {
-        mediaRef.current.pause();
+        videoRef.current.pause();
         onPausedChange(true);
       }
       return;
@@ -649,11 +489,10 @@ export function BiliPlayerDock({
   const handleSwitchQuality = (nextQn: VideoQuality) => {
     if (nextQn === quality) return;
     const liveTime =
-      mediaRef.current && Number.isFinite(mediaRef.current.currentTime)
-        ? mediaRef.current.currentTime
+      videoRef.current && Number.isFinite(videoRef.current.currentTime)
+        ? videoRef.current.currentTime
         : elapsed;
     pendingResumeSecRef.current = liveTime;
-    latestTimeRef.current = liveTime;
     setMediaLoading(true);
     setQuality(nextQn);
   };
@@ -676,9 +515,7 @@ export function BiliPlayerDock({
     const stage = videoStageRef.current as
       | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
       | null;
-    const vid = (mediaRef.current instanceof HTMLVideoElement
-      ? mediaRef.current
-      : null) as
+    const vid = videoRef.current as
       | (HTMLVideoElement & {
           webkitRequestFullscreen?: () => Promise<void> | void;
           webkitEnterFullscreen?: () => void;
@@ -695,67 +532,6 @@ export function BiliPlayerDock({
       vid.webkitRequestFullscreen();
     } else if (vid?.webkitEnterFullscreen) {
       vid.webkitEnterFullscreen();
-    }
-  };
-
-  // Shared native media handlers for both <audio> (mobile audio mode) and <video>
-  const handleMediaLoadedMetadata = (e: SyntheticEvent<HTMLMediaElement>) => {
-    const el = e.currentTarget;
-    if (Number.isFinite(el.duration) && el.duration > 0) {
-      setNativeDuration(el.duration);
-    }
-    el.volume = isMuted ? 0 : volume;
-    el.muted = isMuted;
-    if (pendingResumeSecRef.current > 0) {
-      el.currentTime = Math.min(
-        pendingResumeSecRef.current,
-        Number.isFinite(el.duration)
-          ? Math.max(0, el.duration - 1)
-          : pendingResumeSecRef.current,
-      );
-      pendingResumeSecRef.current = 0;
-    }
-    if (!isPaused && el.paused) {
-      el.play().catch((err) => {
-        if (err instanceof Error && err.name === 'NotAllowedError') {
-          setMediaLoading(false);
-          onPausedChange(true);
-        }
-      });
-    }
-  };
-
-  const handleMediaTimeUpdate = (e: SyntheticEvent<HTMLMediaElement>) => {
-    if (draggingSecRef.current !== null) return;
-    const t = e.currentTarget.currentTime;
-    latestTimeRef.current = t;
-    if (t > 0 && !e.currentTarget.paused) {
-      setMediaLoading(false);
-    }
-    setElapsed(t);
-  };
-
-  const handleMediaEnded = () => {
-    if (playlist.length === 1 && song.bvids.length === 1) {
-      if (playMode === 'loop' && mediaRef.current) {
-        mediaRef.current.currentTime = 0;
-        latestTimeRef.current = 0;
-        mediaRef.current.play().catch(() => {});
-      } else {
-        onPausedChange(true);
-      }
-      return;
-    }
-    onNext();
-  };
-
-  const handleMediaError = () => {
-    setMediaLoading(false);
-    setSeekStart(Math.floor(latestTimeRef.current || elapsed));
-    setSeekNonce((n) => n + 1);
-    setMediaFallback(true);
-    if (isMobile && isAudio) {
-      onChangeView('modal');
     }
   };
 
@@ -793,24 +569,19 @@ export function BiliPlayerDock({
   const isMultiPartSolo = playlist.length <= 1 && song.bvids.length > 1;
   const canStepTracks = playlist.length > 1 || song.bvids.length > 1;
   const embedUrl = getBiliEmbedUrl(currentCut, seekStart);
-  const audioProxyUrl = getBiliAudioProxyUrl(currentCut);
   const videoProxyUrl = getBiliVideoProxyUrl(currentCut, quality);
   const watchUrl = getBiliWatchUrl(currentCut);
   const currentCutLabel = currentCut.label || `版本 ${safeCutIndex + 1}`;
 
-  const statusBadgeText = isProbingProxy
-    ? '检测线路...'
-    : isPaused && useNativeMedia
-      ? '已暂停'
-      : useNativeMedia
-        ? mediaLoading
-          ? '缓冲中...'
-          : usePureAudioElement
-            ? '纯音频'
-            : quality === 64
-              ? '原生 720P'
-              : '原生 360P'
-        : '外链兼容';
+  const statusBadgeText = isPaused
+    ? '已暂停'
+    : useNativeMedia
+      ? mediaLoading
+        ? '缓冲中...'
+        : quality === 64
+          ? '原生 720P'
+          : '原生 360P'
+      : '外链兼容';
 
   const renderQueueItems = (onPicked?: () => void) =>
     isMultiPartSolo
@@ -908,125 +679,106 @@ export function BiliPlayerDock({
         });
 
   // Shared timeline & volume bar component reused in audio, mini, and modal views
-  const renderTimelineAndVolume = (compact?: boolean) => {
-    if (!useNativeMedia) {
-      return (
-        <div className="pt-1.5 border-t border-line/50 text-[11px] text-muted flex items-center gap-1.5">
-          {isProbingProxy ? (
-            <>
-              <Loader2 className="w-3 h-3 animate-spin text-accent shrink-0" />
-              <span>正在检测播放线路...</span>
-            </>
-          ) : (
-            <span>
-              {isAudio
-                ? '当前为 B站外链兼容播放，点击「显示画面」可拖动进度与调节音量'
-                : '当前为 B站官方播放器，请在上方画面内点击播放、拖动进度与调节音量'}
+  const renderTimelineAndVolume = (compact?: boolean) => (
+    <div
+      className={`flex ${
+        compact ? 'flex-col gap-1.5' : 'flex-col sm:flex-row sm:items-center gap-2 sm:gap-3'
+      } pt-1.5 border-t border-line/50`}
+    >
+      <div className="flex items-center gap-2 flex-1 min-w-0">
+        {cutDuration ? (
+          <>
+            <span className="text-[11px] font-mono text-muted w-10 text-right shrink-0">
+              {formatDuration(displayTime)}
             </span>
-          )}
-        </div>
-      );
-    }
 
-    return (
-      <div
-        className={`flex ${
-          compact ? 'flex-col gap-1.5' : 'flex-col sm:flex-row sm:items-center gap-2 sm:gap-3'
-        } pt-1.5 border-t border-line/50`}
-      >
-        <div className="flex items-center gap-2 flex-1 min-w-0">
-          {cutDuration ? (
-            <>
-              <span className="text-[11px] font-mono text-muted w-10 text-right shrink-0">
-                {formatDuration(displayTime)}
-              </span>
-
-              <div className="relative flex-1 flex items-center">
-                <input
-                  type="range"
-                  min={0}
-                  max={cutDuration}
-                  step={1}
-                  value={Math.min(displayTime, cutDuration)}
-                  aria-label="播放进度跳转"
-                  onChange={(e) => {
-                    const val = Number(e.target.value);
-                    draggingSecRef.current = val;
-                    setDraggingSec(val);
-                  }}
-                  onPointerUp={(e) => {
+            <div className="relative flex-1 flex items-center">
+              <input
+                type="range"
+                min={0}
+                max={cutDuration}
+                step={1}
+                value={Math.min(displayTime, cutDuration)}
+                aria-label="播放进度跳转"
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  draggingSecRef.current = val;
+                  setDraggingSec(val);
+                }}
+                onPointerUp={(e) => {
+                  commitSeek(Number((e.target as HTMLInputElement).value));
+                }}
+                onMouseUp={(e) => {
+                  if (draggingSecRef.current !== null) {
                     commitSeek(Number((e.target as HTMLInputElement).value));
-                  }}
-                  onMouseUp={(e) => {
-                    if (draggingSecRef.current !== null) {
-                      commitSeek(Number((e.target as HTMLInputElement).value));
-                    }
-                  }}
-                  onTouchEnd={() => {
-                    if (draggingSecRef.current !== null) {
-                      commitSeek(draggingSecRef.current);
-                    }
-                  }}
-                  onKeyUp={(e) => {
-                    if (
-                      e.key === 'ArrowLeft' ||
-                      e.key === 'ArrowRight' ||
-                      e.key === 'Home' ||
-                      e.key === 'End'
-                    ) {
-                      commitSeek(Number((e.target as HTMLInputElement).value));
-                    }
-                  }}
-                  style={{
-                    background: `linear-gradient(to right, rgb(var(--accent)) 0%, rgb(var(--accent)) ${progressPct}%, rgb(var(--border-line) / 0.75) ${progressPct}%, rgb(var(--border-line) / 0.75) 100%)`,
-                  }}
-                  className="audio-progress-slider w-full cursor-pointer"
-                />
-              </div>
-
-              <span className="text-[11px] font-mono text-muted w-10 shrink-0">
-                {formatDuration(cutDuration)}
-              </span>
-
-              <Tip label="从头重播">
-                <button
-                  type="button"
-                  onClick={() => commitSeek(0)}
-                  aria-label="从头重播"
-                  className="p-1 rounded-md text-muted hover:text-accent hover:bg-accent-soft transition-colors shrink-0"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                </button>
-              </Tip>
-            </>
-          ) : (
-            <div className="flex items-center justify-between gap-2 w-full text-[11px] text-muted">
-              <span className="font-mono">已播 {formatDuration(displayTime)}</span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => commitSeek(Math.max(0, elapsed - 15))}
-                  className="px-2 py-0.5 rounded-md bg-surface border border-line hover:border-accent/40 hover:text-ink"
-                >
-                  -15s
-                </button>
-                <button
-                  type="button"
-                  onClick={() => commitSeek(elapsed + 15)}
-                  className="px-2 py-0.5 rounded-md bg-surface border border-line hover:border-accent/40 hover:text-ink"
-                >
-                  +15s
-                </button>
-              </div>
+                  }
+                }}
+                onTouchEnd={() => {
+                  if (draggingSecRef.current !== null) {
+                    commitSeek(draggingSecRef.current);
+                  }
+                }}
+                onKeyUp={(e) => {
+                  if (
+                    e.key === 'ArrowLeft' ||
+                    e.key === 'ArrowRight' ||
+                    e.key === 'Home' ||
+                    e.key === 'End'
+                  ) {
+                    commitSeek(Number((e.target as HTMLInputElement).value));
+                  }
+                }}
+                style={{
+                  background: `linear-gradient(to right, rgb(var(--accent)) 0%, rgb(var(--accent)) ${progressPct}%, rgb(var(--border-line) / 0.75) ${progressPct}%, rgb(var(--border-line) / 0.75) 100%)`,
+                }}
+                className="audio-progress-slider w-full cursor-pointer"
+              />
             </div>
-          )}
-        </div>
 
-        <div
-          className={`flex items-center ${
-            compact ? 'justify-between' : 'justify-end sm:pl-3 sm:border-l border-line/60'
-          } gap-2 shrink-0`}
-        >
+            <span className="text-[11px] font-mono text-muted w-10 shrink-0">
+              {formatDuration(cutDuration)}
+            </span>
+
+            <Tip label="从头重播">
+              <button
+                type="button"
+                onClick={() => commitSeek(0)}
+                aria-label="从头重播"
+                className="p-1 rounded-md text-muted hover:text-accent hover:bg-accent-soft transition-colors shrink-0"
+              >
+                <RotateCcw className="w-3 h-3" />
+              </button>
+            </Tip>
+          </>
+        ) : (
+          <div className="flex items-center justify-between gap-2 w-full text-[11px] text-muted">
+            <span className="font-mono">已播 {formatDuration(displayTime)}</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => commitSeek(Math.max(0, elapsed - 15))}
+                className="px-2 py-0.5 rounded-md bg-surface border border-line hover:border-accent/40 hover:text-ink"
+              >
+                -15s
+              </button>
+              <button
+                type="button"
+                onClick={() => commitSeek(elapsed + 15)}
+                className="px-2 py-0.5 rounded-md bg-surface border border-line hover:border-accent/40 hover:text-ink"
+              >
+                +15s
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div
+        className={`flex items-center ${
+          compact ? 'justify-between' : 'justify-end sm:pl-3 sm:border-l border-line/60'
+        } gap-2 shrink-0`}
+      >
+        {useNativeMedia ? (
           <div className="flex items-center gap-1.5">
             <Tip label={effectiveVolPct === 0 ? '取消静音' : '静音'}>
               <button
@@ -1061,37 +813,44 @@ export function BiliPlayerDock({
               {effectiveVolPct}%
             </span>
           </div>
+        ) : (
+          <Tip label="当前为外链兼容模式，点小窗或显示画面可调音量" align="right">
+            <span className="inline-flex items-center gap-1 text-[11px] text-muted px-2 py-0.5 rounded-md bg-base/70 border border-line/60">
+              <Volume2 className="w-3 h-3 opacity-70" />
+              <span>画面内调音量</span>
+            </span>
+          </Tip>
+        )}
 
-          {!compact && !isAudio && (
-            <div className="inline-flex items-center rounded-lg border border-line bg-base/80 p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => handleSwitchQuality(64)}
-                className={`px-2 py-0.5 rounded-md transition-colors ${
-                  quality === 64
-                    ? 'bg-accent text-accent-ink font-medium'
-                    : 'text-muted hover:text-ink'
-                }`}
-              >
-                720P
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSwitchQuality(16)}
-                className={`px-2 py-0.5 rounded-md transition-colors ${
-                  quality === 16
-                    ? 'bg-accent text-accent-ink font-medium'
-                    : 'text-muted hover:text-ink'
-                }`}
-              >
-                360P
-              </button>
-            </div>
-          )}
-        </div>
+        {useNativeMedia && !compact && !isAudio && (
+          <div className="inline-flex items-center rounded-lg border border-line bg-base/80 p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => handleSwitchQuality(64)}
+              className={`px-2 py-0.5 rounded-md transition-colors ${
+                quality === 64
+                  ? 'bg-accent text-accent-ink font-medium'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              720P
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSwitchQuality(16)}
+              className={`px-2 py-0.5 rounded-md transition-colors ${
+                quality === 16
+                  ? 'bg-accent text-accent-ink font-medium'
+                  : 'text-muted hover:text-ink'
+              }`}
+            >
+              360P
+            </button>
+          </div>
+        )}
       </div>
-    );
-  };
+    </div>
+  );
 
   return (
     <div
@@ -1225,39 +984,35 @@ export function BiliPlayerDock({
                 </>
               )}
 
-              {!(isMobile && !useNativeMedia && !isProbingProxy) && (
-                <>
-                  <Tip label="收起为底部听歌条（零卡顿）">
-                    <button
-                      type="button"
-                      onClick={() => onChangeView('audio')}
-                      aria-label="仅听歌"
-                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-accent bg-accent-soft/80 hover:bg-accent hover:text-accent-ink transition-colors"
-                    >
-                      <Headphones className="w-3.5 h-3.5" />
-                      <span className={isMini ? 'hidden' : 'hidden sm:inline'}>仅听歌</span>
-                    </button>
-                  </Tip>
+              <Tip label="收起为底部听歌条（零卡顿）">
+                <button
+                  type="button"
+                  onClick={() => onChangeView('audio')}
+                  aria-label="仅听歌"
+                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-accent bg-accent-soft/80 hover:bg-accent hover:text-accent-ink transition-colors"
+                >
+                  <Headphones className="w-3.5 h-3.5" />
+                  <span className={isMini ? 'hidden' : 'hidden sm:inline'}>仅听歌</span>
+                </button>
+              </Tip>
 
-                  <Tip label={isMini ? '展开大窗' : '收起小窗（零卡顿）'}>
-                    <button
-                      type="button"
-                      onClick={() => onChangeView(isMini ? 'modal' : 'mini')}
-                      aria-label={isMini ? '展开大窗' : '收起小窗'}
-                      className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-muted hover:text-ink hover:bg-surface-hover transition-colors"
-                    >
-                      {isMini ? (
-                        <Maximize2 className="w-3.5 h-3.5" />
-                      ) : (
-                        <>
-                          <Minimize2 className="w-3.5 h-3.5" />
-                          <span className="hidden sm:inline">收起小窗</span>
-                        </>
-                      )}
-                    </button>
-                  </Tip>
-                </>
-              )}
+              <Tip label={isMini ? '展开大窗' : '收起小窗（零卡顿）'}>
+                <button
+                  type="button"
+                  onClick={() => onChangeView(isMini ? 'modal' : 'mini')}
+                  aria-label={isMini ? '展开大窗' : '收起小窗'}
+                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium text-muted hover:text-ink hover:bg-surface-hover transition-colors"
+                >
+                  {isMini ? (
+                    <Maximize2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <>
+                      <Minimize2 className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">收起小窗</span>
+                    </>
+                  )}
+                </button>
+              </Tip>
 
               <Tip label="关闭播放器" align="right">
                 <button
@@ -1291,140 +1046,146 @@ export function BiliPlayerDock({
                 : 'flex-1 min-w-0 flex flex-col bg-surface-elevated'
             }
           >
-            {/* Mobile audio mode renders a pure <audio> element (no <video> in DOM, ~2 MB DASH stream) */}
-            {/* Desktop keeps a single persistent <video> across audio/mini/modal for 0ms stutter switching */}
-            {isProbingProxy ? (
-              !isAudio && (
-                <div className="relative w-full aspect-video max-h-[66vh] bg-black shrink-0 flex flex-col items-center justify-center gap-2 text-white/80 text-xs">
-                  <Loader2 className="w-7 h-7 animate-spin" />
-                  <span>正在检测播放线路...</span>
-                </div>
-              )
-            ) : usePureAudioElement ? (
-              <audio
-                ref={(el) => {
-                  mediaRef.current = el;
-                }}
-                key={`audio-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}`}
-                src={audioProxyUrl}
-                preload="auto"
-                autoPlay={!isPaused}
-                onLoadStart={() => setMediaLoading(true)}
-                onLoadedMetadata={handleMediaLoadedMetadata}
-                onLoadedData={() => setMediaLoading(false)}
-                onCanPlay={() => setMediaLoading(false)}
-                onCanPlayThrough={() => setMediaLoading(false)}
-                onWaiting={() => setMediaLoading(true)}
-                onPlaying={() => {
-                  setMediaLoading(false);
-                  onPausedChange(false);
-                }}
-                onPause={() => setMediaLoading(false)}
-                onTimeUpdate={handleMediaTimeUpdate}
-                onEnded={handleMediaEnded}
-                onError={handleMediaError}
-              />
-            ) : (
-              <div
-                ref={videoStageRef}
-                className={
-                  isAudio
-                    ? 'fixed -left-[9999px] bottom-0 w-[320px] h-[180px] opacity-0 pointer-events-none'
-                    : isModal
-                      ? 'relative w-full aspect-video max-h-[66vh] bg-black shrink-0 group/video'
-                      : 'relative w-full aspect-video bg-black shrink-0 group/video'
-                }
-              >
-                {useNativeMedia ? (
-                  <>
-                    <video
-                      ref={(el) => {
-                        mediaRef.current = el;
-                      }}
-                      key={`video-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}-${quality}`}
-                      src={videoProxyUrl}
-                      preload="auto"
-                      autoPlay={!isPaused}
-                      playsInline
-                      controlsList="nodownload"
-                      disableRemotePlayback
-                      disablePictureInPicture={isMobile}
-                      {...({
-                        'webkit-playsinline': 'true',
-                        'x5-playsinline': 'true',
-                        'x5-video-player-type': 'h5-page',
-                        'x5-video-orientation': 'portrait',
-                      } as Record<string, string>)}
+            {/* Unified native <video> element — NEVER unmounts between audio/mini/modal! */}
+            {/* Volume, progress, pause, and buffering stay 100% synced with 0ms stutter! */}
+            <div
+              ref={videoStageRef}
+              className={
+                isAudio
+                  ? 'fixed -left-[9999px] bottom-0 w-[320px] h-[180px] opacity-0 pointer-events-none'
+                  : isModal
+                    ? 'relative w-full aspect-video max-h-[66vh] bg-black shrink-0 group/video'
+                    : 'relative w-full aspect-video bg-black shrink-0 group/video'
+              }
+            >
+              {useNativeMedia ? (
+                <>
+                  <video
+                    ref={videoRef}
+                    key={`video-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}-${quality}`}
+                    src={videoProxyUrl}
+                    preload="auto"
+                    playsInline
+                    onClick={handleVideoClick}
+                    onDoubleClick={handleVideoDoubleClick}
+                    onLoadStart={() => setMediaLoading(true)}
+                    onLoadedMetadata={(e) => {
+                      const el = e.currentTarget;
+                      if (Number.isFinite(el.duration) && el.duration > 0) {
+                        setNativeDuration(el.duration);
+                      }
+                      el.volume = isMuted ? 0 : volume;
+                      el.muted = isMuted;
+                      if (pendingResumeSecRef.current > 0) {
+                        el.currentTime = Math.min(
+                          pendingResumeSecRef.current,
+                          Number.isFinite(el.duration)
+                            ? Math.max(0, el.duration - 1)
+                            : pendingResumeSecRef.current,
+                        );
+                        pendingResumeSecRef.current = 0;
+                      }
+                      if (!isPaused) {
+                        el.play().catch(() => {
+                          onPausedChange(true);
+                        });
+                      }
+                    }}
+                    onCanPlay={() => setMediaLoading(false)}
+                    onWaiting={() => setMediaLoading(true)}
+                    onPlaying={() => {
+                      setMediaLoading(false);
+                      onPausedChange(false);
+                    }}
+                    onPause={() => setMediaLoading(false)}
+                    onTimeUpdate={(e) => {
+                      if (draggingSecRef.current !== null) return;
+                      setElapsed(e.currentTarget.currentTime);
+                    }}
+                    onEnded={() => {
+                      if (playlist.length === 1 && song.bvids.length === 1) {
+                        if (playMode === 'loop' && videoRef.current) {
+                          videoRef.current.currentTime = 0;
+                          videoRef.current.play().catch(() => {});
+                        } else {
+                          onPausedChange(true);
+                        }
+                        return;
+                      }
+                      onNext();
+                    }}
+                    onError={() => {
+                      setMediaLoading(false);
+                      setSeekStart(Math.floor(elapsed));
+                      setSeekNonce((n) => n + 1);
+                      setMediaFallback(true);
+                    }}
+                    className="w-full h-full object-contain cursor-pointer"
+                  />
+
+                  {/* Subtle overlay when buffering or paused inside video views */}
+                  {!isAudio && mediaLoading && !isPaused && (
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/30 pointer-events-none">
+                      <Loader2 className="w-8 h-8 text-white animate-spin" />
+                    </div>
+                  )}
+
+                  {!isAudio && isPaused && (
+                    <button
+                      type="button"
                       onClick={handleVideoClick}
                       onDoubleClick={handleVideoDoubleClick}
-                      onLoadStart={() => setMediaLoading(true)}
-                      onLoadedMetadata={handleMediaLoadedMetadata}
-                      onLoadedData={() => setMediaLoading(false)}
-                      onCanPlay={() => setMediaLoading(false)}
-                      onCanPlayThrough={() => setMediaLoading(false)}
-                      onWaiting={() => setMediaLoading(true)}
-                      onPlaying={() => {
-                        setMediaLoading(false);
-                        onPausedChange(false);
-                      }}
-                      onPause={() => setMediaLoading(false)}
-                      onTimeUpdate={handleMediaTimeUpdate}
-                      onEnded={handleMediaEnded}
-                      onError={handleMediaError}
-                      className="w-full h-full object-contain cursor-pointer"
-                    />
+                      aria-label="继续播放"
+                      className="absolute inset-0 flex items-center justify-center bg-black/35 hover:bg-black/45 transition-colors"
+                    >
+                      <span className="w-14 h-14 rounded-full bg-accent/90 text-accent-ink flex items-center justify-center shadow-glow">
+                        <Play className="w-6 h-6 fill-current ml-0.5" />
+                      </span>
+                    </button>
+                  )}
 
-                    {/* Subtle overlay when buffering or paused inside video views */}
-                    {!isAudio && mediaLoading && !isPaused && (
-                      <div className="absolute inset-0 flex items-center justify-center bg-black/30 pointer-events-none">
-                        <Loader2 className="w-8 h-8 text-white animate-spin" />
-                      </div>
-                    )}
-
-                    {!isAudio && isPaused && (
+                  {/* Fullscreen button on hover in modal/mini */}
+                  {!isAudio && (
+                    <div className="absolute bottom-2.5 right-2.5 opacity-0 group-hover/video:opacity-100 transition-opacity">
                       <button
                         type="button"
-                        onClick={handleVideoClick}
-                        onDoubleClick={handleVideoDoubleClick}
-                        aria-label="继续播放"
-                        className="absolute inset-0 flex items-center justify-center bg-black/35 hover:bg-black/45 transition-colors"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleFullscreen();
+                        }}
+                        aria-label="全屏播放"
+                        className="p-2 rounded-lg bg-black/60 hover:bg-black/80 text-white backdrop-blur-sm transition-colors"
                       >
-                        <span className="w-14 h-14 rounded-full bg-accent/90 text-accent-ink flex items-center justify-center shadow-glow">
-                          <Play className="w-6 h-6 fill-current ml-0.5" />
-                        </span>
+                        <Maximize className="w-4 h-4" />
                       </button>
-                    )}
-
-                    {/* Fullscreen button on hover in modal/mini */}
-                    {!isAudio && (
-                      <div className="absolute bottom-2.5 right-2.5 opacity-0 group-hover/video:opacity-100 transition-opacity">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleFullscreen();
-                          }}
-                          aria-label="全屏播放"
-                          className="p-2 rounded-lg bg-black/60 hover:bg-black/80 text-white backdrop-blur-sm transition-colors"
-                        >
-                          <Maximize className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <iframe
-                    key={`iframe-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}-${seekNonce}`}
-                    src={embedUrl}
-                    title={`Bilibili Player - ${song.title} (${currentCut.bvid})`}
-                    allow="autoplay; fullscreen; picture-in-picture"
-                    allowFullScreen
-                    referrerPolicy="no-referrer-when-downgrade"
-                    className="absolute inset-0 w-full h-full border-0"
-                  />
-                )}
-              </div>
-            )}
+                    </div>
+                  )}
+                </>
+              ) : isPaused ? (
+                !isAudio && (
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-gradient-to-br from-black/90 to-base/30 text-white">
+                    <button
+                      type="button"
+                      onClick={togglePause}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-semibold bg-accent text-accent-ink shadow-glow hover:opacity-95 transition-opacity"
+                    >
+                      <Play className="w-4 h-4 fill-current" />
+                      <span>继续播放（{formatDuration(elapsed)}）</span>
+                    </button>
+                  </div>
+                )
+              ) : (
+                <iframe
+                  key={`iframe-${song.id}-${currentCut.bvid}-${currentCut.page ?? 1}-${seekNonce}`}
+                  src={embedUrl}
+                  title={`Bilibili Player - ${song.title} (${currentCut.bvid})`}
+                  allow="autoplay; fullscreen; picture-in-picture"
+                  allowFullScreen
+                  referrerPolicy="no-referrer-when-downgrade"
+                  className="absolute inset-0 w-full h-full border-0"
+                />
+              )}
+            </div>
 
             {/* Bottom Floating Audio-Only Bar UI */}
             {isAudio && (
@@ -1468,7 +1229,7 @@ export function BiliPlayerDock({
                                 : 'bg-amber-500/12 text-amber-600 border-amber-500/30'
                           }`}
                         >
-                          {(isProbingProxy || (useNativeMedia && mediaLoading && !isPaused)) && (
+                          {useNativeMedia && mediaLoading && !isPaused && (
                             <Loader2 className="w-2.5 h-2.5 animate-spin" />
                           )}
                           <span>{statusBadgeText}</span>
@@ -1500,22 +1261,20 @@ export function BiliPlayerDock({
                         </button>
                       </Tip>
 
-                      {useNativeMedia && (
-                        <Tip label={isPaused ? '继续播放' : '暂停播放'}>
-                          <button
-                            type="button"
-                            onClick={togglePause}
-                            aria-label={isPaused ? '继续播放' : '暂停播放'}
-                            className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-accent text-accent-ink hover:opacity-90 shadow-sm transition-all"
-                          >
-                            {isPaused ? (
-                              <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                            ) : (
-                              <Pause className="w-3.5 h-3.5 fill-current" />
-                            )}
-                          </button>
-                        </Tip>
-                      )}
+                      <Tip label={isPaused ? '继续播放' : '暂停播放'}>
+                        <button
+                          type="button"
+                          onClick={togglePause}
+                          aria-label={isPaused ? '继续播放' : '暂停播放'}
+                          className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-accent text-accent-ink hover:opacity-90 shadow-sm transition-all"
+                        >
+                          {isPaused ? (
+                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                          ) : (
+                            <Pause className="w-3.5 h-3.5 fill-current" />
+                          )}
+                        </button>
+                      </Tip>
 
                       <Tip label={isMultiPartSolo ? '下一P' : '下一首'}>
                         <button
@@ -1705,22 +1464,20 @@ export function BiliPlayerDock({
                         <SkipBack className="w-3.5 h-3.5" />
                       </button>
                     </Tip>
-                    {useNativeMedia && (
-                      <Tip label={isPaused ? '继续播放' : '暂停播放'}>
-                        <button
-                          type="button"
-                          onClick={togglePause}
-                          aria-label={isPaused ? '继续播放' : '暂停播放'}
-                          className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-accent text-accent-ink hover:opacity-90 shadow-sm transition-all"
-                        >
-                          {isPaused ? (
-                            <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-                          ) : (
-                            <Pause className="w-3.5 h-3.5 fill-current" />
-                          )}
-                        </button>
-                      </Tip>
-                    )}
+                    <Tip label={isPaused ? '继续播放' : '暂停播放'}>
+                      <button
+                        type="button"
+                        onClick={togglePause}
+                        aria-label={isPaused ? '继续播放' : '暂停播放'}
+                        className="inline-flex items-center justify-center w-8 h-8 rounded-lg bg-accent text-accent-ink hover:opacity-90 shadow-sm transition-all"
+                      >
+                        {isPaused ? (
+                          <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                        ) : (
+                          <Pause className="w-3.5 h-3.5 fill-current" />
+                        )}
+                      </button>
+                    </Tip>
                     <Tip label={isMultiPartSolo ? '下一P' : '下一首'}>
                       <button
                         type="button"
@@ -1783,13 +1540,9 @@ export function BiliPlayerDock({
 
                 {renderTimelineAndVolume(isMini)}
 
-                {isModal && (useNativeMedia || song.note) && (
+                {isModal && (
                   <div className="text-[11px] text-muted flex flex-wrap items-center justify-between gap-2">
-                    {useNativeMedia && (
-                      <span className="hidden sm:inline">
-                        提示：空格暂停/继续，← / → 快退/快进 5 秒，双击画面全屏
-                      </span>
-                    )}
+                    <span>提示：空格暂停/继续，← / → 快退/快进 5 秒，双击画面全屏</span>
                     {song.note && (
                       <span className="truncate max-w-md italic text-ink/70">“{song.note}”</span>
                     )}
