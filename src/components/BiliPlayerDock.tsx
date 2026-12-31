@@ -311,6 +311,56 @@ export function BiliPlayerDock({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPaused, useNativeMedia]);
 
+  // Kick-start native media loading/playback on mobile browsers where async mounted elements may stall
+  useEffect(() => {
+    if (!song || !currentCut || !useNativeMedia || isPaused) return;
+    const el = mediaRef.current;
+    if (!el) return;
+    let cancelled = false;
+
+    if (el.readyState === 0) {
+      try {
+        el.load();
+      } catch {
+        // Ignore load errors
+      }
+    }
+    const playPromise = el.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err) => {
+        if (!cancelled && err instanceof Error && err.name === 'NotAllowedError') {
+          setMediaLoading(false);
+          onPausedChange(true);
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trackKey, useNativeMedia, usePureAudioElement, quality]);
+
+  // 8s loading watchdog: never stay stuck spinning on "缓冲中..." on mobile or blocked nodes
+  useEffect(() => {
+    if (!song || !currentCut || !useNativeMedia || !mediaLoading || isPaused) return;
+    const timer = window.setTimeout(() => {
+      const el = mediaRef.current;
+      if (el && el.readyState >= 2 && !el.paused) {
+        setMediaLoading(false);
+        return;
+      }
+      setMediaLoading(false);
+      setSeekStart(Math.floor(latestTimeRef.current));
+      setSeekNonce((n) => n + 1);
+      setMediaFallback(true);
+      if (isMobile && isAudio) {
+        onChangeView('modal');
+      }
+    }, 8000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trackKey, useNativeMedia, usePureAudioElement, quality, mediaLoading, isPaused, isMobile, isAudio]);
+
   // Fallback estimated timer for iframe mode only
   useEffect(() => {
     if (!song || !currentCut || isPaused || useNativeMedia) return;
@@ -494,7 +544,15 @@ export function BiliPlayerDock({
   const togglePause = () => {
     if (useNativeMedia && mediaRef.current) {
       if (isPaused || mediaRef.current.paused) {
-        mediaRef.current.play().catch(() => {});
+        if (mediaRef.current.readyState < 2) {
+          setMediaLoading(true);
+        }
+        mediaRef.current.play().catch((err) => {
+          if (err instanceof Error && err.name === 'NotAllowedError') {
+            setMediaLoading(false);
+            onPausedChange(true);
+          }
+        });
         onPausedChange(false);
       } else {
         mediaRef.current.pause();
@@ -602,9 +660,12 @@ export function BiliPlayerDock({
       );
       pendingResumeSecRef.current = 0;
     }
-    if (!isPaused) {
-      el.play().catch(() => {
-        onPausedChange(true);
+    if (!isPaused && el.paused) {
+      el.play().catch((err) => {
+        if (err instanceof Error && err.name === 'NotAllowedError') {
+          setMediaLoading(false);
+          onPausedChange(true);
+        }
       });
     }
   };
@@ -613,6 +674,9 @@ export function BiliPlayerDock({
     if (draggingSecRef.current !== null) return;
     const t = e.currentTarget.currentTime;
     latestTimeRef.current = t;
+    if (t > 0 && !e.currentTarget.paused) {
+      setMediaLoading(false);
+    }
     setElapsed(t);
   };
 
@@ -635,6 +699,9 @@ export function BiliPlayerDock({
     setSeekStart(Math.floor(latestTimeRef.current || elapsed));
     setSeekNonce((n) => n + 1);
     setMediaFallback(true);
+    if (isMobile && isAudio) {
+      onChangeView('modal');
+    }
   };
 
   // Delay single click slightly so double-click enters fullscreen instead of being swallowed by pause overlay
@@ -1164,7 +1231,9 @@ export function BiliPlayerDock({
                 autoPlay={!isPaused}
                 onLoadStart={() => setMediaLoading(true)}
                 onLoadedMetadata={handleMediaLoadedMetadata}
+                onLoadedData={() => setMediaLoading(false)}
                 onCanPlay={() => setMediaLoading(false)}
+                onCanPlayThrough={() => setMediaLoading(false)}
                 onWaiting={() => setMediaLoading(true)}
                 onPlaying={() => {
                   setMediaLoading(false);
@@ -1174,7 +1243,6 @@ export function BiliPlayerDock({
                 onTimeUpdate={handleMediaTimeUpdate}
                 onEnded={handleMediaEnded}
                 onError={handleMediaError}
-                className="hidden"
               />
             ) : (
               <div
@@ -1211,7 +1279,9 @@ export function BiliPlayerDock({
                       onDoubleClick={handleVideoDoubleClick}
                       onLoadStart={() => setMediaLoading(true)}
                       onLoadedMetadata={handleMediaLoadedMetadata}
+                      onLoadedData={() => setMediaLoading(false)}
                       onCanPlay={() => setMediaLoading(false)}
+                      onCanPlayThrough={() => setMediaLoading(false)}
                       onWaiting={() => setMediaLoading(true)}
                       onPlaying={() => {
                         setMediaLoading(false);
